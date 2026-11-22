@@ -3,7 +3,7 @@
 /**
  * Encodes given 4-byte int into array
  */
-std::array<std::uint8_t, 4> encode_quad_in_arr(std::uint32_t sequence) {
+std::vector<std::uint8_t> encode_quad_in_arr(std::uint32_t sequence) {
     return {
         static_cast<std::uint8_t>((sequence >> 24) & 0xFF),  // only keeps last byte, FF
         static_cast<std::uint8_t>((sequence >> 16) & 0xFF),
@@ -13,9 +13,9 @@ std::array<std::uint8_t, 4> encode_quad_in_arr(std::uint32_t sequence) {
 }
 
 /**
- * Decodes given array of 4 bytes, into its respective 4-byte int
+ * Decodes first four ints of array, into its respective 4-byte int
  */
-std::uint32_t decode_quad_in_arr(const std::array<std::uint8_t, 4>& bytes) {
+std::uint32_t decode_quad_in_arr(const std::vector<std::uint8_t>& bytes) {
     return 
         (static_cast<std::uint32_t>(bytes[0]) << 24) |
         (static_cast<std::uint32_t>(bytes[1]) << 16) |
