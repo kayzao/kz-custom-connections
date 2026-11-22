@@ -1,4 +1,4 @@
-#include <cstdint>
+#include <cstdint> // provides fixed-width ints, for packet fields, platform agnostic
 #include <iostream>
 
 int main() {
