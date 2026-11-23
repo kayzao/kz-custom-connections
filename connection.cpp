@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -33,6 +34,9 @@ namespace
 
     // Rety timeout between handshake retries
     constexpr auto retry_interval = std::chrono::milliseconds{200};
+    constexpr auto pending_timeout = std::chrono::seconds{5};
+    constexpr auto peer_idle_timeout = std::chrono::minutes{2};
+    constexpr std::size_t max_peers = 64;
 
     // Monotonic clock used for timeout deadlines
     using Clock = std::chrono::steady_clock;
@@ -97,10 +101,49 @@ namespace
         std::random_device random;
         return std::uniform_int_distribution<std::uint32_t>{1}(random);
     }
+
+    /**
+     * Creates and returns a sockaddr_in structure initialized with the provided Ipv4Address.
+     * It sets the address family to IPv4, converts port to network byte order, and sets the address in network byte order. 
+     */
+    sockaddr_in socket_address(Ipv4Address address)
+    {
+        sockaddr_in result{};
+        result.sin_family = AF_INET;
+        result.sin_port = htons(address.port);
+        result.sin_addr.s_addr = htonl(address.ip);
+        return result;
+    }
 }
 
-// Opens a UDP socket and binds it to the requested loopback port (0 asks the OS to choose one).
-Endpoint::Endpoint(std::uint16_t local_port)
+/**
+ *  Static method that takes a string view representing an IPv4 address and a port number.
+ *  It validates the address format, and returns the representative Ipv4Address object. 
+ *  If the input is invalid, it throws an std::invalid_argument exception.
+ */
+Ipv4Address Ipv4Address::parse(std::string_view ip, std::uint16_t port)
+{
+    in_addr address{};
+    if (ip.find('\0') != std::string_view::npos ||
+        inet_pton(AF_INET, std::string(ip).c_str(), &address) != 1)
+    {
+        throw std::invalid_argument("invalid IPv4 address: " + std::string(ip));
+    }
+    return {ntohl(address.s_addr), port};
+}
+
+std::string Ipv4Address::to_string() const
+{
+    const in_addr address{htonl(ip)};
+    char text[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET, &address, text, sizeof(text)))
+    {
+        throw std::system_error(errno, std::generic_category(), "inet_ntop");
+    }
+    return std::string(text) + ':' + std::to_string(port);
+}
+
+Endpoint::Endpoint(Ipv4Address local, Mode mode) : mode_(mode)
 {
     fd_ = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd_ < 0)
@@ -108,10 +151,7 @@ Endpoint::Endpoint(std::uint16_t local_port)
         throw std::system_error(errno, std::generic_category(), "socket");
     }
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(local_port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto address = socket_address(local);
 
     if (bind(fd_, reinterpret_cast<const sockaddr *>(&address),
              sizeof(address)) < 0)
@@ -128,7 +168,7 @@ Endpoint::~Endpoint()
     close(fd_);
 }
 
-// Blocks for one datagram, validates its sequence header, and returns its payload and source port.
+// Blocks for one datagram and returns its payload and source address.
 ReceivedPacket Endpoint::receive()
 {
     // The 1,200-byte budget includes the sequence header.
@@ -164,7 +204,7 @@ ReceivedPacket Endpoint::receive()
 
     return ReceivedPacket{
         packet->sequence,
-        ntohs(src.sin_port),
+        {ntohl(src.sin_addr.s_addr), ntohs(src.sin_port)},
         std::vector<std::uint8_t>(
             packet->payload.begin(),
             packet->payload.end())};
@@ -201,8 +241,7 @@ std::optional<ReceivedPacket> Endpoint::receive_for(std::chrono::milliseconds ti
     return receive();
 }
 
-// Adds the next sequence header and sends the payload to a loopback destination port.
-void Endpoint::send_to(std::uint16_t destination_port,
+void Endpoint::send_to(Ipv4Address destination,
                        std::span<const std::uint8_t> payload)
 {
     if (payload.size() > max_datagram_size - sequence_size)
@@ -213,18 +252,15 @@ void Endpoint::send_to(std::uint16_t destination_port,
     auto packet = encode_num_in_payload(next_sequence_);
     packet.insert(packet.end(), payload.begin(), payload.end());
 
-    sockaddr_in destination{};
-    destination.sin_family = AF_INET;
-    destination.sin_port = htons(destination_port);
-    destination.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto address = socket_address(destination);
 
     const auto sent = sendto(
         fd_,
         packet.data(),
         packet.size(),
         0,
-        reinterpret_cast<const sockaddr *>(&destination),
-        sizeof(destination));
+        reinterpret_cast<const sockaddr *>(&address),
+        sizeof(address));
     if (sent < 0)
     {
         throw std::system_error(errno, std::generic_category(), "sendto");
@@ -257,10 +293,15 @@ std::optional<ReceivedPacket> Endpoint::receive_until(Clock::time_point deadline
 }
 
 // Performs the client handshake, retrying until the peer is ready or the timeout expires.
-void Endpoint::connect_to(std::uint16_t destination_port,
-                          std::chrono::milliseconds timeout)
+PeerHandle Endpoint::connect_to(Ipv4Address destination,
+                                std::chrono::milliseconds timeout)
 {
-    if (peer_)
+    if (mode_ != Mode::Client)
+    {
+        throw std::logic_error("only client endpoints can initiate connections");
+    }
+    std::erase_if(peers_, [](const auto &entry) { return entry.second.expires_at <= Clock::now(); });
+    if (!peers_.empty())
     {
         throw std::logic_error("endpoint already has a peer");
     }
@@ -276,13 +317,13 @@ void Endpoint::connect_to(std::uint16_t destination_port,
     while (Clock::now() < deadline)
     {
         // sends to dest with given handshake_id and session_id=0
-        send_to(destination_port, encode_frame(outgoing));
+        send_to(destination, encode_frame(outgoing));
         const auto retry_at = std::min(deadline, Clock::now() + retry_interval);
         while (auto packet = receive_until(retry_at))
         {
             const auto frame = decode_frame(packet->payload);
             // if received packet is from different src, or frame is invalid
-            if (packet->src_port != destination_port || !frame || frame->handshake_id != handshake_id)
+            if (packet->source != destination || !frame || frame->handshake_id != handshake_id)
             {
                 continue;
             }
@@ -295,111 +336,114 @@ void Endpoint::connect_to(std::uint16_t destination_port,
             if (outgoing.type == FrameType::Confirm && frame->type == FrameType::Ready &&
                 frame->session == outgoing.session)
             {
-                peer_ = Peer{destination_port, handshake_id, frame->session, false};
-                return;
+                peers_.emplace(destination, Peer{handshake_id, frame->session, true,
+                                                 Clock::now() + peer_idle_timeout});
+                return {destination, frame->session};
             }
         }
     }
     throw std::runtime_error("connection handshake timed out");
 }
 
-// Performs the server side of the handshake and returns the connected client's source port.
-std::uint16_t Endpoint::accept(std::chrono::milliseconds timeout)
+void Endpoint::send_message(PeerHandle handle, std::span<const std::uint8_t> payload)
 {
-    if (peer_)
+    const auto peer = peers_.find(handle.address);
+    if (peer == peers_.end() || !peer->second.established ||
+        peer->second.session != handle.session || peer->second.expires_at <= Clock::now())
     {
-        throw std::logic_error("endpoint already has a peer");
-    }
-    if (timeout.count() <= 0 || timeout.count() > std::numeric_limits<int>::max())
-    {
-        throw std::invalid_argument("handshake timeout must fit a positive poll timeout");
-    }
-
-    const auto deadline = Clock::now() + timeout;
-
-    // nullopt until it has begun a handshake (received valid Connect frame)
-    std::optional<Peer> pending;
-    while (auto packet = receive_until(deadline))
-    {
-        const auto frame = decode_frame(packet->payload);
-
-        // disregard invalid received frame
-        if (!frame)
-        {
-            continue;
-        }
-        // if frame is Connect, and it is the first in the handshake, update state and create sesson ID
-        if (!pending && frame->type == FrameType::Connect && frame->session == 0)
-        {
-            pending = Peer{packet->src_port, frame->handshake_id, fresh_id(), true};
-        }
-        // if handshake not started yet, or pending handshake's port is diff than this packet, or different handshake id, ignore this one
-        if (!pending || packet->src_port != pending->port || frame->handshake_id != pending->handshake_id)
-        {
-            continue;
-        }
-        // if first part of handshake received, respond with ACCEPT
-        if (frame->type == FrameType::Connect && frame->session == 0)
-        {
-            send_to(pending->port, encode_frame({FrameType::Accept, pending->handshake_id, pending->session}));
-        }
-        // received last part of handhshake, send READY and update peer
-        else if (frame->type == FrameType::Confirm && frame->session == pending->session)
-        {
-            send_to(pending->port, encode_frame({FrameType::Ready, pending->handshake_id, pending->session}));
-            peer_ = pending;
-            return peer_->port;
-        }
-    }
-    throw std::runtime_error("timed out waiting for a confirmed connection");
-}
-
-// Sends application data in a session-tagged Data frame to the established peer.
-void Endpoint::send_message(std::span<const std::uint8_t> payload)
-{
-    if (!peer_)
-    {
-        throw std::logic_error("endpoint has no connected peer");
+        throw std::logic_error("peer session is no longer connected");
     }
     if (payload.size() > max_datagram_size - sequence_size - frame_header_size)
     {
         throw std::length_error("message exceeds the connected payload limit");
     }
 
-    auto bytes = encode_frame({FrameType::Data, peer_->handshake_id, peer_->session});
+    auto bytes = encode_frame({FrameType::Data, peer->second.handshake_id, handle.session});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
-    send_to(peer_->port, bytes);
+    send_to(handle.address, bytes);
 }
-
-// Waits for a valid Data frame from the established peer; returns nullopt on timeout.
-std::optional<ReceivedPacket> Endpoint::receive_message_for(std::chrono::milliseconds timeout)
+/**
+ * Waits for network traffic until the timeout. Will either return a newly created Peer or a received message
+ */
+std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds timeout)
 {
-    if (!peer_)
-    {
-        throw std::logic_error("endpoint has no connected peer");
-    }
     if (timeout.count() <= 0 || timeout.count() > std::numeric_limits<int>::max())
     {
-        throw std::invalid_argument("message timeout must fit a positive poll timeout");
+        throw std::invalid_argument("service timeout must fit a positive poll timeout");
     }
 
     const auto deadline = Clock::now() + timeout;
     while (auto packet = receive_until(deadline))
     {
         const auto frame = decode_frame(packet->payload);
-        if (packet->src_port != peer_->port || !frame || frame->handshake_id != peer_->handshake_id ||
-            frame->session != peer_->session)
+        if (!frame)
         {
             continue;
         }
-        if (frame->type == FrameType::Data)
+
+        const auto source = packet->source;
+        const auto now = Clock::now();
+
+        // If we are a Server, and the frame is trying a Connect for the first step:
+        if (mode_ == Mode::Server && frame->type == FrameType::Connect &&
+            frame->handshake_id != 0 && frame->session == 0)
         {
-            packet->payload.erase(packet->payload.begin(), packet->payload.begin() + frame_header_size);
-            return packet;
+            // remove expired peer records if their connection is expired
+            std::erase_if(peers_, [now](const auto &entry) { return entry.second.expires_at <= now; });
+            auto peer = peers_.find(source);
+
+            // if we aren't already connected with this peer, and we have space,
+            if (peer == peers_.end() && peers_.size() < max_peers)
+            {
+                // Add this peer with random session ID, set its state respectively
+                // Update peer variable to keep track of inserted peer
+                peer = peers_.emplace(source, Peer{frame->handshake_id, fresh_id(), false,
+                                                  now + pending_timeout}).first;
+            }
+            // If peer exists, and handshake matches (could be a retry so this is seperated)
+            if (peer != peers_.end() && peer->second.handshake_id == frame->handshake_id)
+            {
+                send_to(source, encode_frame({FrameType::Accept, frame->handshake_id, peer->second.session}));
+            }
+
+            // move onto next datagram
+            continue;
         }
-        if (peer_->accepted && frame->type == FrameType::Confirm)
+
+        // if packet is from unrecognized source, drop
+        const auto entry = peers_.find(source);
+        if (entry == peers_.end())
         {
-            send_to(peer_->port, encode_frame({FrameType::Ready, peer_->handshake_id, peer_->session}));
+            continue;
+        }
+
+        auto &peer = entry->second;
+        // if peer is expired, or handshake mismatch (different session), drop
+        if (peer.expires_at <= now || peer.handshake_id != frame->handshake_id ||
+            peer.session != frame->session)
+        {
+            continue;
+        }
+
+        const PeerHandle handle{source, peer.session};
+        if (mode_ == Mode::Server && frame->type == FrameType::Confirm)
+        {
+            // A duplicate Confirm can mean the client missed Ready.
+            send_to(source, encode_frame({FrameType::Ready, peer.handshake_id, peer.session}));
+            peer.expires_at = now + peer_idle_timeout;
+            if (!peer.established)
+            {
+                peer.established = true;
+                return PeerConnected{handle};
+            }
+        }
+        else if (peer.established && frame->type == FrameType::Data)
+        {
+            // update connection expiration time, save payload
+            peer.expires_at = now + peer_idle_timeout;
+            // remove protocol frame header (10 bytes)
+            packet->payload.erase(packet->payload.begin(), packet->payload.begin() + frame_header_size);
+            return MessageReceived{handle, std::move(*packet)};
         }
     }
     return std::nullopt;

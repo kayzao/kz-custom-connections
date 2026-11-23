@@ -1,49 +1,44 @@
-// Receive and print one UDP datagram on loopback port 9000.
-
+#include <chrono>
 #include <exception>
 #include <iostream>
-#include <vector>
 
 #include "connection.hpp"
 
-// Accepts one client, receives its message, prefixes it, and sends it back.
-int main() {
-    try {
-        // declares an endpoint binded to 9000
-        Endpoint endpoint{9000};
-        const auto peer_port = endpoint.accept();
-        std::cout << "Connected peer on port " << peer_port << '\n';
-        const auto message = endpoint.receive_message_for(std::chrono::seconds{5});
-        if (!message) {
-            std::cerr << "Timed out waiting for a message\n";
-            return 1;
+int main(int argc, char *argv[])
+{
+    if (argc > 2)
+    {
+        std::cerr << "Usage: receiver [bind-ip]\n";
+        return 1;
+    }
+
+    try
+    {
+        const auto local = Ipv4Address::parse(argc > 1 ? argv[1] : "127.0.0.1", 9000);
+        Endpoint endpoint{local, Endpoint::Mode::Server};
+        std::cout << "Listening on " << local.to_string() << std::endl;
+
+        while (true)
+        {
+            const auto event = endpoint.service_for(std::chrono::seconds{1});
+            if (!event)
+            {
+                continue;
+            }
+            if (const auto *connected = std::get_if<PeerConnected>(&*event))
+            {
+                std::cout << "Connected peer " << connected->peer.address.to_string() << std::endl;
+                continue;
+            }
+
+            const auto &message = std::get<MessageReceived>(*event);
+            const auto &packet = message.packet;
+            std::cout << packet.source.to_string() << " sequence " << packet.sequence << std::endl;
+            endpoint.send_message(message.peer, packet.payload);
         }
-        const auto& packet = *message;
-
-        std::cout << "sequence: 0x" << std::hex << packet.sequence << '\n';
-        std::cout << "source port:" << std::hex << packet.src_port << '\n';
-        std::cout << "payload: ";
-        if (!packet.payload.empty()) {
-            std::cout.write(reinterpret_cast<const char*>(packet.payload.data()),
-                            static_cast<std::streamsize>(packet.payload.size()));
-        }
-        std::cout << '\n';
-
-        constexpr char reply_prefix[] = "received: ";
-        std::vector<std::uint8_t> reply_payload(
-            reply_prefix,
-            reply_prefix + sizeof(reply_prefix) - 1
-        );
-        reply_payload.insert(
-            reply_payload.end(),
-            packet.payload.begin(),
-            packet.payload.end()
-        );
-
-        std::cout << "replying to source...\n";
-        endpoint.send_message(reply_payload);
-
-    } catch (const std::exception& error) {
+    }
+    catch (const std::exception &error)
+    {
         std::cerr << error.what() << '\n';
         return 1;
     }
