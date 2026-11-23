@@ -13,10 +13,14 @@ int main() {
         // sends to port 9000 given payload
         endpoint.send_to(9000, payload);
 
-        auto reply_packet = endpoint.receive();
-        if (!reply_packet.payload.empty()) {
-            std::cout.write(reinterpret_cast<const char*>(reply_packet.payload.data()),
-                            static_cast<std::streamsize>(reply_packet.payload.size()));
+        auto reply_packet = endpoint.receive_for(std::chrono::seconds{1});
+        if (!reply_packet) {
+            std::cout << "No packet recieved in reply\n";
+            return 0;
+        }
+        if (!reply_packet->payload.empty()) {
+            std::cout.write(reinterpret_cast<const char*>(reply_packet->payload.data()),
+                            static_cast<std::streamsize>(reply_packet->payload.size()));
         }
         std::cout << std::endl;
 
