@@ -26,11 +26,12 @@ namespace
     // Size of packet seqnum in bytes
     constexpr std::size_t sequence_size = 4;
 
-    // Size of protocol frame header in bytes (type, version, handshake ID, session ID)
-    constexpr std::size_t frame_header_size = 10;
+    // Type, version, and one ID. Accept carries both the attempt and session IDs.
+    constexpr std::size_t single_id_header_size = 6;
+    constexpr std::size_t accept_header_size = 10;
 
     // Version number, written into each frame
-    constexpr std::uint8_t protocol_version = 1;
+    constexpr std::uint8_t protocol_version = 3;
 
     // Rety timeout between handshake retries
     constexpr auto retry_interval = std::chrono::milliseconds{200};
@@ -61,38 +62,66 @@ namespace
     struct Frame
     {
         FrameType type;
-        std::uint32_t handshake_id;
+        std::uint32_t attempt_id;
         std::uint32_t session;
     };
 
-    // Serializes a frame header, including its type, version, handshake ID, and session ID.
     std::vector<std::uint8_t> encode_frame(Frame frame)
     {
         std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(frame.type), protocol_version};
-        append_u32_be(bytes, frame.handshake_id);
-        append_u32_be(bytes, frame.session);
+        // If connecting or accepting, attempt id must be tracked
+        if (frame.type == FrameType::Connect || frame.type == FrameType::Accept)
+        {
+            append_u32_be(bytes, frame.attempt_id);
+        }
+        // all frames should have session id except Connect
+        if (frame.type != FrameType::Connect)
+        {
+            append_u32_be(bytes, frame.session);
+        }
         return bytes;
     }
 
     // Parses a frame header, and rejects short, wrong-version, or incorrectly sized control frames.
     std::optional<Frame> decode_frame(std::span<const std::uint8_t> bytes)
     {
-        if (bytes.size() < frame_header_size || bytes[1] != protocol_version)
+        if (bytes.size() < single_id_header_size || bytes[1] != protocol_version)
         {
             return std::nullopt;
         }
         const auto type = static_cast<FrameType>(bytes[0]);
-        if (type != FrameType::Data && bytes.size() != frame_header_size)
+        const auto header_size = type == FrameType::Accept ? accept_header_size : single_id_header_size;
+        if (type != FrameType::Data && bytes.size() != header_size)
         {
             return std::nullopt;
         }
-        const auto handshake_id = read_u32_be(bytes.subspan(2, 4));
-        const auto session = read_u32_be(bytes.subspan(6, 4));
-        if (!handshake_id || !session)
+
+        // First ID (attemptID or sessionID depending on frame type)
+        const auto first_id = *read_u32_be(bytes.subspan(2));
+        if (first_id == 0)
         {
             return std::nullopt;
         }
-        return Frame{type, *handshake_id, *session};
+        switch (type)
+        {
+        case FrameType::Connect:
+            return Frame{type, first_id, 0};
+        case FrameType::Accept:
+        {
+            // session is the second id
+            const auto session = *read_u32_be(bytes.subspan(single_id_header_size));
+            if (session != 0)
+            {
+                return Frame{type, first_id, session};
+            }
+            break;
+        }
+        case FrameType::Confirm:
+        case FrameType::Ready:
+        case FrameType::Data:
+            return Frame{type, 0, first_id};
+        }
+        return std::nullopt;
     }
 
     // Generates a nonzero random 32-bit ID for a handshake attempt or session.
@@ -104,7 +133,7 @@ namespace
 
     /**
      * Creates and returns a sockaddr_in structure initialized with the provided Ipv4Address.
-     * It sets the address family to IPv4, converts port to network byte order, and sets the address in network byte order. 
+     * It sets the address family to IPv4, converts port to network byte order, and sets the address in network byte order.
      */
     sockaddr_in socket_address(Ipv4Address address)
     {
@@ -118,7 +147,7 @@ namespace
 
 /**
  *  Static method that takes a string view representing an IPv4 address and a port number.
- *  It validates the address format, and returns the representative Ipv4Address object. 
+ *  It validates the address format, and returns the representative Ipv4Address object.
  *  If the input is invalid, it throws an std::invalid_argument exception.
  */
 Ipv4Address Ipv4Address::parse(std::string_view ip, std::uint16_t port)
@@ -300,7 +329,10 @@ PeerHandle Endpoint::connect_to(Ipv4Address destination,
     {
         throw std::logic_error("only client endpoints can initiate connections");
     }
-    std::erase_if(peers_, [](const auto &entry) { return entry.second.expires_at <= Clock::now(); });
+    // Remove expired peer from table
+    std::erase_if(peers_, [](const auto &entry)
+                  { return entry.second.expires_at <= Clock::now(); });
+    // Prevents client endpoints from connecting to another peer while active
     if (!peers_.empty())
     {
         throw std::logic_error("endpoint already has a peer");
@@ -311,32 +343,30 @@ PeerHandle Endpoint::connect_to(Ipv4Address destination,
     }
 
     const auto deadline = Clock::now() + timeout;
-    const auto handshake_id = fresh_id();
-    Frame outgoing{FrameType::Connect, handshake_id, 0};
+    const auto attempt_id = fresh_id();
+    Frame outgoing{FrameType::Connect, attempt_id, 0};
 
     while (Clock::now() < deadline)
     {
-        // sends to dest with given handshake_id and session_id=0
         send_to(destination, encode_frame(outgoing));
         const auto retry_at = std::min(deadline, Clock::now() + retry_interval);
         while (auto packet = receive_until(retry_at))
         {
             const auto frame = decode_frame(packet->payload);
-            // if received packet is from different src, or frame is invalid
-            if (packet->source != destination || !frame || frame->handshake_id != handshake_id)
+            if (packet->source != destination || !frame)
             {
                 continue;
             }
             if (outgoing.type == FrameType::Connect && frame->type == FrameType::Accept &&
-                frame->session != 0)
+                frame->attempt_id == attempt_id)
             {
-                outgoing = Frame{FrameType::Confirm, handshake_id, frame->session};
+                outgoing = Frame{FrameType::Confirm, 0, frame->session};
                 break;
             }
             if (outgoing.type == FrameType::Confirm && frame->type == FrameType::Ready &&
                 frame->session == outgoing.session)
             {
-                peers_.emplace(destination, Peer{handshake_id, frame->session, true,
+                peers_.emplace(destination, Peer{0, frame->session, true,
                                                  Clock::now() + peer_idle_timeout});
                 return {destination, frame->session};
             }
@@ -353,12 +383,12 @@ void Endpoint::send_message(PeerHandle handle, std::span<const std::uint8_t> pay
     {
         throw std::logic_error("peer session is no longer connected");
     }
-    if (payload.size() > max_datagram_size - sequence_size - frame_header_size)
+    if (payload.size() > max_datagram_size - sequence_size - single_id_header_size)
     {
         throw std::length_error("message exceeds the connected payload limit");
     }
 
-    auto bytes = encode_frame({FrameType::Data, peer->second.handshake_id, handle.session});
+    auto bytes = encode_frame({FrameType::Data, 0, handle.session});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     send_to(handle.address, bytes);
 }
@@ -385,11 +415,11 @@ std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds tim
         const auto now = Clock::now();
 
         // If we are a Server, and the frame is trying a Connect for the first step:
-        if (mode_ == Mode::Server && frame->type == FrameType::Connect &&
-            frame->handshake_id != 0 && frame->session == 0)
+        if (mode_ == Mode::Server && frame->type == FrameType::Connect)
         {
             // remove expired peer records if their connection is expired
-            std::erase_if(peers_, [now](const auto &entry) { return entry.second.expires_at <= now; });
+            std::erase_if(peers_, [now](const auto &entry)
+                          { return entry.second.expires_at <= now; });
             auto peer = peers_.find(source);
 
             // if we aren't already connected with this peer, and we have space,
@@ -397,13 +427,14 @@ std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds tim
             {
                 // Add this peer with random session ID, set its state respectively
                 // Update peer variable to keep track of inserted peer
-                peer = peers_.emplace(source, Peer{frame->handshake_id, fresh_id(), false,
-                                                  now + pending_timeout}).first;
+                peer = peers_.emplace(source, Peer{frame->attempt_id, fresh_id(), false,
+                                                   now + pending_timeout})
+                           .first;
             }
-            // If peer exists, and handshake matches (could be a retry so this is seperated)
-            if (peer != peers_.end() && peer->second.handshake_id == frame->handshake_id)
+            if (peer != peers_.end() && !peer->second.established &&
+                peer->second.attempt_id == frame->attempt_id)
             {
-                send_to(source, encode_frame({FrameType::Accept, frame->handshake_id, peer->second.session}));
+                send_to(source, encode_frame({FrameType::Accept, frame->attempt_id, peer->second.session}));
             }
 
             // move onto next datagram
@@ -418,9 +449,7 @@ std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds tim
         }
 
         auto &peer = entry->second;
-        // if peer is expired, or handshake mismatch (different session), drop
-        if (peer.expires_at <= now || peer.handshake_id != frame->handshake_id ||
-            peer.session != frame->session)
+        if (peer.expires_at <= now || peer.session != frame->session)
         {
             continue;
         }
@@ -429,11 +458,12 @@ std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds tim
         if (mode_ == Mode::Server && frame->type == FrameType::Confirm)
         {
             // A duplicate Confirm can mean the client missed Ready.
-            send_to(source, encode_frame({FrameType::Ready, peer.handshake_id, peer.session}));
+            send_to(source, encode_frame({FrameType::Ready, 0, peer.session}));
             peer.expires_at = now + peer_idle_timeout;
             if (!peer.established)
             {
                 peer.established = true;
+                peer.attempt_id = 0;
                 return PeerConnected{handle};
             }
         }
@@ -441,8 +471,7 @@ std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds tim
         {
             // update connection expiration time, save payload
             peer.expires_at = now + peer_idle_timeout;
-            // remove protocol frame header (10 bytes)
-            packet->payload.erase(packet->payload.begin(), packet->payload.begin() + frame_header_size);
+            packet->payload.erase(packet->payload.begin(), packet->payload.begin() + single_id_header_size);
             return MessageReceived{handle, std::move(*packet)};
         }
     }
