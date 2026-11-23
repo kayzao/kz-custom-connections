@@ -26,3 +26,19 @@ Enet provides simple connetion interface
 - Larger packets are fragmented and reassembled
 - Protocol commands (ACKs and packet transfer) are aggregated into larger protoocl packets to maximize utilization of conenction and reduce packetloss
 - Provides congestion and flow control.
+
+
+## QUIC
+
+TCP necessitates an intiial 3-way handshake, followed by a 1-round-trip TLS handshake, which negotiates encryoption parameters, authenticates server via certificates, and exchanges keys.
+
+QUIC includes TLS with the first send, thus reducing latency on startup (1 RTT total)
+
+QUIC also offers QUIC 0-RTT which uses cached credentials
+
+Each QUIC packet has one header with per-packet PN, and multiple frames. Only frames are resent, not packets, if no ACKs are received. Frames can contain
+payload data or other control functions (ACK, etc)
+
+ACKs contain delay information from receival of packet to ACK sent (better RTT estimation). ACK ranges (SACK) and time-based loss detections are built in.
+
+QUIC uses "long" header (20-40 octets) during setup for additional info and "short" (10-12 octets) otherwise
