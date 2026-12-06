@@ -11,14 +11,18 @@ int main() {
 
     // store in 4-byte array
     auto payload = encode_quad_in_arr(sequence);
-    for (auto byte : payload) {
-        std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned int>(byte) << ' ';
-    }
 
     char const * hi = "hi";
 
     payload.push_back(hi[0]);
     payload.push_back(hi[1]);
+
+    std::cout << "sending payload: ";
+
+    for (auto byte : payload) {
+        std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned int>(byte) << ' ';
+    }
+    std::cout << std::endl;
 
     // receive side
     if (payload.size() <= 4) {
