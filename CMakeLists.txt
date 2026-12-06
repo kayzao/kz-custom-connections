@@ -5,7 +5,7 @@ project(custom_connections LANGUAGES CXX) # declares C++ project
 # target_compile_features(packet_demo PRIVATE cxx_std_20) # requests C++ 20
 
 # package into STATIC library (ie, SHARED/STATIC/MODULE/OBJECT)
-add_library(packet_codec STATIC packet.cpp)
+add_library(packet_codec STATIC packet.cpp connection.cpp)
 target_compile_features(packet_codec PUBLIC cxx_std_20)
 
 add_executable(packet_demo main.cpp)

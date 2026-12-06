@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "packet.hpp"
+#include "connection.hpp"
 
 int main() {
     std::uint32_t sequence = 0x01020304;
@@ -23,6 +24,9 @@ int main() {
         std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned int>(byte) << ' ';
     }
     std::cout << std::endl;
+
+    Endpoint endpoint(9001);
+
 
     // receive side
     if (payload.size() <= 4) {
