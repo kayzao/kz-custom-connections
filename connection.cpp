@@ -12,6 +12,11 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+namespace {
+constexpr std::size_t max_datagram_size = 1200;
+constexpr std::size_t sequence_size = 4;
+}
+
 Endpoint::Endpoint(std::uint16_t local_port) {
     fd_ = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd_ < 0) {
@@ -37,7 +42,7 @@ Endpoint::~Endpoint() {
 
 ReceivedPacket Endpoint::receive() {
     // The 1,200-byte budget includes the sequence header.
-    std::array<std::uint8_t, 1200> buffer;
+    std::array<std::uint8_t, max_datagram_size> buffer;
     iovec bytes{buffer.data(), buffer.size()};
     msghdr message{};
     message.msg_iov = &bytes;
@@ -60,4 +65,35 @@ ReceivedPacket Endpoint::receive() {
         packet->sequence,
         std::vector<std::uint8_t>(packet->payload.begin(), packet->payload.end())
     };
+}
+
+/**
+ * Auto encodes next seqnum and sends to given destination port on LOOPBACK_ADDR
+ */
+void Endpoint::send_to(std::uint16_t destination_port,
+                       std::span<const std::uint8_t> payload) {
+    if (payload.size() > max_datagram_size - sequence_size) {
+        throw std::length_error("Payload exceeds the 1196-byte demo limit");
+    }
+
+    auto packet = encode_quad_in_arr(next_sequence_);
+    packet.insert(packet.end(), payload.begin(), payload.end());
+
+    sockaddr_in destination{};
+    destination.sin_family = AF_INET;
+    destination.sin_port = htons(destination_port);
+    destination.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    const auto sent = sendto(
+        fd_,
+        packet.data(),
+        packet.size(),
+        0,
+        reinterpret_cast<const sockaddr*>(&destination),
+        sizeof(destination)
+    );
+    if (sent < 0) {
+        throw std::system_error(errno, std::generic_category(), "sendto");
+    }
+    ++next_sequence_;
 }
