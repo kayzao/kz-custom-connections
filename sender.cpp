@@ -1,31 +1,46 @@
-#include <array>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <string_view>
 
 #include "connection.hpp"
 
-// Connects to the loopback receiver, sends "hi", and prints its reply.
-int main() {
-    try {
-        // binds to random port
-        Endpoint endpoint{0};
-        const std::array<std::uint8_t, 2> payload{'h', 'i'};
-        endpoint.connect_to(9000);
-        endpoint.send_message(payload);
+int main(int argc, char *argv[])
+{
+    if (argc > 3)
+    {
+        std::cerr << "Usage: sender [server-ip [message]]\n";
+        return 1;
+    }
 
-        auto reply_packet = endpoint.receive_message_for(std::chrono::seconds{1});
-        if (!reply_packet) {
+    try
+    {
+        const auto server = Ipv4Address::parse(argc > 1 ? argv[1] : "127.0.0.1", 9000);
+        Endpoint endpoint{Ipv4Address::parse("0.0.0.0", 0)};
+        const auto peer = endpoint.connect_to(server);
+        const std::string_view message = argc > 2 ? argv[2] : "hi";
+        endpoint.send_message(peer, {reinterpret_cast<const std::uint8_t *>(message.data()),
+                                     message.size()});
+
+        const auto reply = endpoint.service_for(std::chrono::seconds{1});
+        if (!reply)
+        {
             std::cerr << "Timed out waiting for a reply\n";
             return 1;
         }
-        if (!reply_packet->payload.empty()) {
-            std::cout.write(reinterpret_cast<const char*>(reply_packet->payload.data()),
-                            static_cast<std::streamsize>(reply_packet->payload.size()));
-        }
-        std::cout << std::endl;
 
-    } catch (const std::exception& error) {
+        const auto &payload = std::get<MessageReceived>(*reply).packet.payload;
+        std::cout << "received: ";
+        if (!payload.empty())
+        {
+            std::cout.write(reinterpret_cast<const char *>(payload.data()),
+                            static_cast<std::streamsize>(payload.size()));
+        }
+        std::cout << '\n';
+    }
+    catch (const std::exception &error)
+    {
         std::cerr << error.what() << '\n';
         return 1;
     }
