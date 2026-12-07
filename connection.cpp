@@ -40,15 +40,26 @@ Endpoint::~Endpoint() {
     close(fd_);
 }
 
+/**
+ * Receives IPv4 message on given socket and returns the received packet
+ */
 ReceivedPacket Endpoint::receive() {
     // The 1,200-byte budget includes the sequence header.
     std::array<std::uint8_t, max_datagram_size> buffer;
     iovec bytes{buffer.data(), buffer.size()};
+
+    // store source address
+    sockaddr_in src{};
+    src.sin_family = AF_INET;
+
     msghdr message{};
-    message.msg_iov = &bytes;
+    message.msg_name = &src; // stores src address
+    message.msg_namelen = sizeof(src);
+    message.msg_iov = &bytes; // stores datagram bytes
     message.msg_iovlen = 1;
 
     const auto received = recvmsg(fd_, &message, 0);
+
     if (received < 0) {
         throw std::system_error(errno, std::generic_category(), "recvmsg");
     }
@@ -56,14 +67,18 @@ ReceivedPacket Endpoint::receive() {
         throw std::runtime_error("Datagram exceeds the 1200-byte demo limit");
     }
 
-    const auto packet = decode_packet({buffer.data(), static_cast<std::size_t>(received)});
+    const auto packet = decode_payload({buffer.data(), static_cast<std::size_t>(received)});
     if (!packet) {
         throw std::runtime_error("Datagram is shorter than the four-byte sequence header");
     }
 
     return ReceivedPacket{
         packet->sequence,
-        std::vector<std::uint8_t>(packet->payload.begin(), packet->payload.end())
+        ntohs(src.sin_port),
+        std::vector<std::uint8_t>(
+            packet->payload.begin(),
+            packet->payload.end()
+        )
     };
 }
 
@@ -76,7 +91,7 @@ void Endpoint::send_to(std::uint16_t destination_port,
         throw std::length_error("Payload exceeds the 1196-byte demo limit");
     }
 
-    auto packet = encode_quad_in_arr(next_sequence_);
+    auto packet = encode_num_in_payload(next_sequence_);
     packet.insert(packet.end(), payload.begin(), payload.end());
 
     sockaddr_in destination{};

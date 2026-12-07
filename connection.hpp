@@ -6,6 +6,7 @@
 
 struct ReceivedPacket {
     std::uint32_t sequence;
+    std::uint16_t src_port;
     std::vector<std::uint8_t> payload;
 };
 
