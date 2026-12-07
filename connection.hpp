@@ -85,12 +85,9 @@ public:
     std::optional<EndpointEvent> service_for(std::chrono::milliseconds timeout);
 
 private:
-    /**
-     * Represents a peer connection, containing unique handshake_id, session identifier, bool `established` to indicate connection status, and a time_point for tracking when the connection expires. 
-     */    
     struct Peer
     {
-        std::uint32_t handshake_id;
+        std::uint32_t attempt_id; // Zero once established.
         std::uint32_t session;
         bool established;
         std::chrono::steady_clock::time_point expires_at;

@@ -1,16 +1,19 @@
-cmake_minimum_required(VERSION 3.16) # minimum CMake version
-project(custom_connections LANGUAGES CXX) # declares C++ project
+cmake_minimum_required(VERSION 3.16)
+project(custom_connections LANGUAGES CXX)
 
-# add_executable(packet_demo main.cpp packet.cpp) # defines exec "packet_demo" with source file "main.cpp"
-# target_compile_features(packet_demo PRIVATE cxx_std_20) # requests C++ 20
-
-# package into STATIC library (ie, SHARED/STATIC/MODULE/OBJECT)
 add_library(packet_codec STATIC packet.cpp connection.cpp)
 target_compile_features(packet_codec PUBLIC cxx_std_20)
+target_include_directories(packet_codec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_executable(receiver receiver.cpp)
-# PRIVATE: linking only for this target, PUBLIC: linking for this target and all targets that link to it, INTERFACE: linking only for targets that link to this target
-target_link_libraries(receiver PRIVATE packet_codec)
+add_executable(custom_server examples/server.cpp)
+target_link_libraries(custom_server PRIVATE packet_codec)
 
-add_executable(sender sender.cpp)
-target_link_libraries(sender PRIVATE packet_codec)
+add_executable(custom_client examples/client.cpp)
+target_link_libraries(custom_client PRIVATE packet_codec)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(handshake_restart_test tests/handshake_restart_test.cpp)
+    target_link_libraries(handshake_restart_test PRIVATE packet_codec)
+    add_test(NAME handshake_restart COMMAND handshake_restart_test)
+endif()
