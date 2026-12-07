@@ -5,18 +5,19 @@
 
 #include "connection.hpp"
 
+// Connects to the loopback receiver, sends "hi", and prints its reply.
 int main() {
     try {
         // binds to random port
         Endpoint endpoint{0};
         const std::array<std::uint8_t, 2> payload{'h', 'i'};
-        // sends to port 9000 given payload
-        endpoint.send_to(9000, payload);
+        endpoint.connect_to(9000);
+        endpoint.send_message(payload);
 
-        auto reply_packet = endpoint.receive_for(std::chrono::seconds{1});
+        auto reply_packet = endpoint.receive_message_for(std::chrono::seconds{1});
         if (!reply_packet) {
-            std::cout << "No packet recieved in reply\n";
-            return 0;
+            std::cerr << "Timed out waiting for a reply\n";
+            return 1;
         }
         if (!reply_packet->payload.empty()) {
             std::cout.write(reinterpret_cast<const char*>(reply_packet->payload.data()),

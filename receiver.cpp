@@ -6,12 +6,19 @@
 
 #include "connection.hpp"
 
+// Accepts one client, receives its message, prefixes it, and sends it back.
 int main() {
     try {
         // declares an endpoint binded to 9000
         Endpoint endpoint{9000};
-        // blocking receive on port 9000
-        const auto packet = endpoint.receive();
+        const auto peer_port = endpoint.accept();
+        std::cout << "Connected peer on port " << peer_port << '\n';
+        const auto message = endpoint.receive_message_for(std::chrono::seconds{5});
+        if (!message) {
+            std::cerr << "Timed out waiting for a message\n";
+            return 1;
+        }
+        const auto& packet = *message;
 
         std::cout << "sequence: 0x" << std::hex << packet.sequence << '\n';
         std::cout << "source port:" << std::hex << packet.src_port << '\n';
@@ -34,7 +41,7 @@ int main() {
         );
 
         std::cout << "replying to source...\n";
-        endpoint.send_to(packet.src_port, reply_payload);
+        endpoint.send_message(reply_payload);
 
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
