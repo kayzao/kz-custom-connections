@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <poll.h>
 
 namespace {
 constexpr std::size_t max_datagram_size = 1200;
@@ -80,6 +81,35 @@ ReceivedPacket Endpoint::receive() {
             packet->payload.end()
         )
     };
+}
+
+/**
+ * Receives IPv4 message on given socket and returns the received packet
+ * Throws on timeout
+ */
+std::optional<ReceivedPacket> Endpoint::receive_for(std::chrono::milliseconds timeout) {
+    if (timeout.count() < 0) {
+        throw std::invalid_argument("timeout cannot be negative");
+    }
+    if (timeout.count() > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("timeout is too large for poll");
+    }
+
+    pollfd socket_event{};
+    socket_event.fd = fd_;
+    socket_event.events = POLLIN;
+
+    const int ready = poll(&socket_event, 1, static_cast<int>(timeout.count()));
+
+    if (ready == 0) {
+        // Timeout exceeded
+        return std::nullopt;
+    }
+    if (ready < 0) {
+        throw std::system_error(errno, std::generic_category(), "poll");
+    }
+
+    return receive();
 }
 
 /**

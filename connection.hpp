@@ -24,6 +24,10 @@ public:
     // Throws on a socket error or an invalid datagram.
     ReceivedPacket receive();
 
+    // Blocks for one datagram and returns and owning copy of its payload.
+    // Throws on a socket error, invalid datagram, or timeout
+    std::optional<ReceivedPacket> receive_for(std::chrono::milliseconds timeout);
+
     // Sends application bytes to a loopback port with a sequence header.
     void send_to(std::uint16_t destination_port,
                  std::span<const std::uint8_t> payload);
