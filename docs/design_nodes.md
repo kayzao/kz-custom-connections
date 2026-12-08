@@ -1,5 +1,10 @@
 # Various Protocol Design Notes
 
+## TCP
+
+- Standard protocol, presents a stream of data that ensures in-order delivery, retries, congestion and flow control, with state set up from a three-way handshake
+- Header is 20+ bytes: Src/dest port numbers (2B each), Seq num and Ack
+
 ## Enet
 
 - Prioritize low latency, frequent messages, necessitating reliability, sequencing, unrestricted packet sizes, connection management
