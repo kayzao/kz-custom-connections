@@ -26,7 +26,7 @@ namespace transport
     /**
      * Returns the next DATA frame to send on the specified channel, considering the current credit usage and budget. This is used to prepare outbound packets with reliable or unreliable data frames.
      */
-    std::optional<Data> Peer::next_data(Channel channel, Credit staged, std::size_t budget) const
+    std::optional<Frame> Peer::next_data(Channel channel, Credit staged, std::size_t budget) const
     {
         const auto overhead = data_header_size(channel);
         if (budget <= overhead)
@@ -35,15 +35,69 @@ namespace transport
         {
             for (auto item = reliable_.lower_bound({channel, 0}); item != reliable_.end() && item->first.channel == channel; ++item)
             {
-                if (item->second.retry && item->second.bytes.size() <= budget - overhead)
-                    return Data{channel, item->first.sequence, item->second.bytes};
+                const auto &[id, send] = *item;
+                if (send.bytes.size() <= message_limit(channel))
+                {
+                    if (send.retry && send.bytes.size() <= budget - overhead)
+                        return Data{channel, id.sequence, send.bytes};
+                    continue;
+                }
+                // Resend lost chunks before submitting more from this message.
+                for (std::size_t chunk = 0; chunk < send.next_fragment; ++chunk)
+                    if (send.retry_fragments.test(chunk))
+                        if (auto fragment = make_fragment(id, send.bytes, chunk, budget))
+                            return std::move(*fragment);
+                if (auto fragment = make_fragment(id, send.bytes, send.next_fragment, budget))
+                    return std::move(*fragment);
             }
         }
         const auto &queue = outgoing_[index(channel)];
-        if (queue.empty() || queue.front().bytes.size() > budget - overhead ||
-            !can_commit(channel, queue.front().bytes.size(), staged))
+        if (queue.empty() || !can_commit(channel, queue.front().bytes.size(), staged))
             return std::nullopt;
-        return Data{channel, static_cast<Number>(sequence_[index(channel)]), queue.front().bytes};
+        const auto &bytes = queue.front().bytes;
+        const MessageId id{channel, static_cast<Number>(sequence_[index(channel)])};
+        if (bytes.size() > message_limit(channel))
+        {
+            if (auto fragment = make_fragment(id, bytes, 0, budget))
+                return std::move(*fragment);
+        }
+        else if (bytes.size() <= budget - overhead)
+            return Data{channel, id.sequence, bytes};
+        return std::nullopt;
+    }
+
+    std::optional<Fragment> Peer::make_fragment(MessageId id, const Bytes &bytes, std::size_t chunk, std::size_t budget)
+    {
+        if (chunk >= fragment_count(bytes.size()))
+            return std::nullopt;
+        const auto offset = chunk * fragment_bytes;
+        const auto size = std::min(fragment_bytes, bytes.size() - offset);
+        if (size + fragment_header_size > budget)
+            return std::nullopt;
+        const auto start = bytes.begin() + offset;
+        return Fragment{id.channel, id.sequence, static_cast<Number>(bytes.size()),
+                        static_cast<std::uint16_t>(chunk), Bytes(start, start + size)};
+    }
+
+    Peer::ReliableSend &Peer::begin_reliable(MessageId id, Time now)
+    {
+        auto &queue = outgoing_[index(id.channel)];
+        sent_total_.bytes += queue.front().bytes.size();
+        ++sent_total_.messages;
+        ++sequence_[index(id.channel)];
+        auto &send = reliable_.try_emplace(id, ReliableSend{std::move(queue.front().bytes), now}).first->second;
+        queue.pop_front();
+        return send;
+    }
+
+    void Peer::commit_fragment(const Fragment &fragment, Time now)
+    {
+        const MessageId id{fragment.channel, fragment.sequence};
+        const auto entry = reliable_.find(id);
+        auto &send = entry == reliable_.end() ? begin_reliable(id, now) : entry->second;
+        send.retry_fragments.reset(fragment.index);
+        if (send.next_fragment == fragment.index)
+            ++send.next_fragment;
     }
 
     /**
@@ -60,23 +114,14 @@ namespace transport
                 existing->second.retry = false;
                 return;
             }
+            begin_reliable(id, now);
+            return;
         }
-        auto &queue = outgoing_[index(data.channel)];
-        // Packet construction stages IDs and credit. Only a successful socket send commits them.
         if (numbered(data.channel))
             ++sequence_[index(data.channel)];
-        if (reliable(data.channel))
-        {
-            sent_total_.bytes += data.payload.size();
-            ++sent_total_.messages;
-            reliable_.emplace(id, ReliableSend{std::move(queue.front().bytes), now});
-        }
-        else
-        {
-            queued_bytes_ -= data.payload.size();
-            --queued_messages_;
-        }
-        queue.pop_front();
+        queued_bytes_ -= data.payload.size();
+        --queued_messages_;
+        outgoing_[index(data.channel)].pop_front();
     }
 
     /**
@@ -155,10 +200,31 @@ namespace transport
          */
         const auto oldest = std::ranges::min_element(reliable_, {}, [](const auto &item)
                                                      { return item.second.committed_at; });
-        if (oldest != reliable_.end() && packet_size(out.packet) + numbered_data_header_size +
-            oldest->second.bytes.size() <= datagram_limit)
-            out.packet.frames.emplace_back(Data{oldest->first.channel, oldest->first.sequence, oldest->second.bytes});
-        else if (!close_deadline_ && !covers(acknowledged_credit_, local_credit_))
+        const auto budget = datagram_limit - packet_size(out.packet);
+        if (oldest != reliable_.end())
+        {
+            const auto &[id, send] = *oldest;
+            if (send.bytes.size() <= message_limit(id.channel))
+            {
+                if (send.bytes.size() + numbered_data_header_size <= budget)
+                    out.packet.frames.emplace_back(Data{id.channel, id.sequence, send.bytes});
+            }
+            else
+            {
+                for (std::size_t chunk = 0; chunk < send.next_fragment; ++chunk)
+                {
+                    if (send.acked_fragments.test(chunk))
+                        continue;
+                    if (auto fragment = make_fragment(id, send.bytes, chunk, budget))
+                    {
+                        out.packet.frames.emplace_back(std::move(*fragment));
+                        break;
+                    }
+                }
+            }
+        }
+        if (packet_size(out.packet) + credit_frame_size <= datagram_limit &&
+            !close_deadline_ && !covers(acknowledged_credit_, local_credit_))
             out.packet.frames.emplace_back(local_credit_);
         append_acks(out.packet, now, datagram_limit - packet_size(out.packet));
         return out;
@@ -172,11 +238,12 @@ namespace transport
     std::optional<Outbound> Peer::prepare_short(Time now) const
     {
         Outbound out{Packet{Kind::Short, remote_id_, static_cast<Number>(next_pn_)}};
-        if (close_ack_)
+        if (close_ack_ || fin_ack_)
         {
+            const auto &proof = close_ack_ ? *close_ack_ : *fin_ack_;
             if (ack_only_sent_.size() >= ack_budget)
                 return std::nullopt;
-            out.packet.frames.emplace_back(received_.single_ack(close_ack_->pn, close_ack_->arrival, now));
+            out.packet.frames.emplace_back(received_.single_ack(proof.pn, proof.arrival, now));
             return out;
         }
         if (drain_deadline_ && now >= *drain_deadline_)
@@ -199,6 +266,15 @@ namespace transport
             out.packet.frames.emplace_back(Close{static_cast<std::uint16_t>(close_reason_)});
             return out;
         }
+        if (!finished_ && !remote_closed_ && fin_send_ && fin_send_->deadline &&
+            now >= fin_send_->send_at && limit >= used_with_proof + fin_frame_size)
+        {
+            append_proof(out, now);
+            out.packet.frames.emplace_back(Fin{{static_cast<Number>(sequence_[0]),
+                                               static_cast<Number>(sequence_[1])}});
+            append_acks(out.packet, now, limit - packet_size(out.packet));
+            return out;
+        }
         if (!finished_ && !remote_closed_)
             if (auto probe = prepare_probe(now))
                 return probe;
@@ -219,10 +295,15 @@ namespace transport
                 if (!data)
                     continue;
                 budget -= frame_size(*data);
-                if (reliable(channel) && !reliable_.contains({channel, data->sequence}))
+                if (reliable(channel))
                 {
-                    staged.bytes += data->payload.size();
-                    ++staged.messages;
+                    const auto *fragment = std::get_if<Fragment>(&*data);
+                    const auto seq = fragment ? fragment->sequence : std::get<Data>(*data).sequence;
+                    if (!reliable_.contains({channel, seq}))
+                    {
+                        staged.bytes += fragment ? fragment->total : std::get<Data>(*data).payload.size();
+                        ++staged.messages;
+                    }
                 }
                 out.packet.frames.emplace_back(std::move(*data));
             }
@@ -291,8 +372,16 @@ namespace transport
         }
         if (out.carries_proof)
             proof_due_ = false;
-        if (close_ack_ && !eliciting(packet))
-            close_ack_.reset();
+        if (!eliciting(packet))
+        {
+            if (close_ack_)
+                close_ack_.reset();
+            else if (fin_ack_)
+            {
+                fin_ack_.reset();
+                fin_ack_submitted_ = true;
+            }
+        }
 
         Transmission transmission{packet.number, now, packet_size(packet), {}, std::nullopt};
         bool sent_data = false;
@@ -305,6 +394,12 @@ namespace transport
                 if (reliable(data->channel))
                     transmission.messages.push_back({data->channel, data->sequence});
             }
+            else if (const auto *fragment = std::get_if<Fragment>(&frame))
+            {
+                sent_data = true;
+                commit_fragment(*fragment, now);
+                transmission.fragments.push_back({{fragment->channel, fragment->sequence}, fragment->index});
+            }
             else if (const auto *ack = std::get_if<Ack>(&frame))
                 received_.sent(*ack);
             else if (const auto *credit = std::get_if<Credit>(&frame))
@@ -313,6 +408,12 @@ namespace transport
                 advertised_credit_ = maximum(advertised_credit_, *credit);
                 if (covers(*credit, local_credit_))
                     credit_deadline_.reset();
+            }
+            else if (std::holds_alternative<Fin>(frame))
+            {
+                fin_send_->sent.insert(packet.number);
+                fin_send_->send_at = now + fin_send_->backoff;
+                fin_send_->backoff = std::min(fin_send_->backoff * retry_backoff_factor, Duration{maximum_retry_interval});
             }
             else if (std::holds_alternative<Close>(frame))
             {
@@ -330,6 +431,7 @@ namespace transport
         }
         else
             ack_only_sent_.push_back(now);
+        complete_fin(now);
     }
 
 } // namespace transport

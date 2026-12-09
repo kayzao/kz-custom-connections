@@ -38,22 +38,36 @@ namespace transport
 
     Inbox::SlotId Inbox::store_reliable(Channel channel, Number pn, std::span<const std::uint8_t> payload)
     {
-        if (payload.size() > storage_.size() - end_)
+        const auto id = reserve_reliable(channel, pn, payload.size());
+        write_reliable(id, 0, payload);
+        return id;
+    }
+
+    Inbox::SlotId Inbox::reserve_reliable(Channel channel, Number pn, std::size_t size)
+    {
+        if (size > storage_.size() - end_)
             compact();
-        if (free_slots_.empty() || payload.size() > storage_.size() - end_)
+        if (free_slots_.empty() || size > storage_.size() - end_)
             throw std::logic_error("admitted reliable data exceeded reserved capacity");
 
         const auto id = free_slots_.back();
         free_slots_.pop_back();
-        std::ranges::copy(payload, storage_.data() + end_);
-        slots_[id] = {end_, payload.size(), channel, pn, last_, none};
+        slots_[id] = {end_, size, channel, pn, last_, none};
         if (last_ == none)
             first_ = id;
         else
             slots_[last_].following = id;
         last_ = id;
-        end_ += payload.size();
+        end_ += size;
         return id;
+    }
+
+    void Inbox::write_reliable(SlotId id, std::size_t offset, std::span<const std::uint8_t> payload)
+    {
+        const auto &slot = slots_[id];
+        if (offset > slot.size || payload.size() > slot.size - offset)
+            throw std::logic_error("reliable write exceeds its reserved slot");
+        std::ranges::copy(payload, storage_.data() + slot.offset + offset);
     }
 
     void Inbox::push_ready(Ready value)

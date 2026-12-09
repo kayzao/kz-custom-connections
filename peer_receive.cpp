@@ -105,33 +105,75 @@ namespace transport
         Admission admission{received_total_, {}};
         for (const auto &frame : packet.frames)
         {
+            const auto *fragment = std::get_if<Fragment>(&frame);
             const auto *data = std::get_if<Data>(&frame);
-            if (!data || !reliable(data->channel))
+            if (!fragment && (!data || !reliable(data->channel)))
                 continue;
-            const auto ch = index(data->channel);
-            const auto seq = data->sequence;
-            const auto next = next_expected_[ch];
-            if (seq < next)
-                continue;
-            if (std::uint64_t{seq} >= next + reliable_sequence_window)
+            const MessageId id = fragment ? MessageId{fragment->channel, fragment->sequence}
+                                          : MessageId{data->channel, data->sequence};
+            const auto ch = index(id.channel);
+            if ((remote_fin_ && id.sequence >= remote_fin_->end[ch]) ||
+                std::uint64_t{id.sequence} >= next_expected_[ch] + reliable_sequence_window)
             {
                 fail(Failure::Protocol, now);
                 return std::nullopt;
             }
-            const auto slot = seq % reliable_sequence_window;
-            const bool already_seen = data->channel == Channel::ReliableOrdered ? ordered_[slot].has_value() : unordered_[slot];
-            if (already_seen || !admission.unique[ch].insert(seq).second)
+            if (received_message(id))
                 continue;
+
+            // Reserve the total and one slot once, even when a later chunk arrives first.
+            const auto size = fragment ? fragment->total : data->payload.size();
+            if (const auto existing = assemblies_.find(id); existing != assemblies_.end())
+            {
+                if (!fragment || existing->second.total != size)
+                {
+                    fail(Failure::Protocol, now);
+                    return std::nullopt;
+                }
+                continue;
+            }
+            const auto [entry, fresh] = admission.unique.try_emplace(id, size);
+            if (!fresh)
+            {
+                if (entry->second != size)
+                {
+                    fail(Failure::Protocol, now);
+                    return std::nullopt;
+                }
+                continue;
+            }
             if (admission.total.messages >= advertised_credit_.messages ||
-                data->payload.size() > advertised_credit_.bytes - admission.total.bytes)
+                size > advertised_credit_.bytes - admission.total.bytes)
             {
                 fail(Failure::FlowControl, now);
                 return std::nullopt;
             }
             ++admission.total.messages;
-            admission.total.bytes += data->payload.size();
+            admission.total.bytes += size;
         }
         return admission;
+    }
+
+    void Peer::retire_send(MessageId id)
+    {
+        const auto entry = reliable_.find(id);
+        if (entry == reliable_.end())
+            return;
+        queued_bytes_ -= entry->second.bytes.size();
+        --queued_messages_;
+        reliable_.erase(entry);
+    }
+
+    void Peer::acknowledge_fragment(FragmentId id)
+    {
+        const auto entry = reliable_.find(id.message);
+        if (entry == reliable_.end())
+            return;
+        auto &send = entry->second;
+        send.acked_fragments.set(id.index);
+        send.retry_fragments.reset(id.index);
+        if (send.acked_fragments.count() == fragment_count(send.bytes.size()))
+            retire_send(id.message);
     }
 
     /**
@@ -147,17 +189,18 @@ namespace transport
             finish(Failure::None, now);
             return;
         }
+        if (fin_send_ && fin_send_->deadline && intersects(acks, fin_send_->sent))
+        {
+            fin_send_->acknowledged = true;
+            fin_send_->deadline.reset();
+            fin_send_->sent.clear();
+        }
         for (const auto &packet : recovery_.on_ack(acks, now))
         {
-            for (const auto id : packet.messages)
-            {
-                const auto entry = reliable_.find(id);
-                if (entry == reliable_.end())
-                    continue;
-                queued_bytes_ -= entry->second.bytes.size();
-                --queued_messages_;
-                reliable_.erase(entry);
-            }
+            for (const auto &id : packet.messages)
+                retire_send(id);
+            for (const auto &id : packet.fragments)
+                acknowledge_fragment(id);
             if (packet.credit)
                 acknowledged_credit_ = maximum(acknowledged_credit_, *packet.credit);
         }
@@ -181,6 +224,7 @@ namespace transport
             return;
         std::vector<Ack> acks;
         const Close *closing = nullptr;
+        const Fin *fin = nullptr;
         bool ping = false;
         for (const auto &frame : packet.frames)
         {
@@ -191,22 +235,35 @@ namespace transport
                     return;
                 acks.push_back(*ack);
             }
+            else if (const auto *end = std::get_if<Fin>(&frame))
+                fin = end;
             else if (const auto *close = std::get_if<Close>(&frame))
                 closing = close;
             else if (std::holds_alternative<Ping>(frame))
                 ping = true;
         }
-        // CLOSE can share its packet only with acknowledgments.
-        if (closing && acks.size() + 1 != packet.frames.size())
+        // A shutdown frame shares a packet only with ACKs.
+        if ((closing || fin) && acks.size() + 1 != packet.frames.size())
             return;
         if (phase_ == Phase::Accepting && !handshake_ack(acks))
             return;
         if (remote_closed_ || finished_)
         {
+            if (fin && remote_fin_ == *fin && drain_deadline_ && now < *drain_deadline_)
+                fin_ack_ = Proof{packet.number, now};
             if (closing)
                 receive_close(*closing, packet.number, now);
             if (close_deadline_)
                 acknowledge(acks, now);
+            return;
+        }
+        if (fin && remote_fin_ == *fin)
+        {
+            // A repeated FIN gets an ACK even when its PN has aged out of history.
+            fin_ack_ = Proof{packet.number, now};
+            refresh_idle(now);
+            acknowledge(acks, now);
+            complete_fin(now);
             return;
         }
         if (received_.too_old(packet.number))
@@ -221,6 +278,11 @@ namespace transport
         /**
          * Check all frames and reliable credit before acknowledging or committing any of them.
          */
+        if (fin && !matches_fin(*fin))
+        {
+            fail(Failure::Protocol, now);
+            return;
+        }
         auto admission = admit(packet, now);
         if (!admission)
             return;
@@ -238,7 +300,7 @@ namespace transport
             proof_due_ = false;
         }
         refresh_idle(now);
-        received_.record(packet.number, now, eliciting(packet), closing || ping || completed_handshake);
+        received_.record(packet.number, now, eliciting(packet), closing || fin || ping || completed_handshake);
         if (ping)
             received_.report_all(now);
         acknowledge(acks, now);
@@ -249,8 +311,15 @@ namespace transport
         }
         if (finished_)
             return;
+        if (fin)
+        {
+            remote_fin_ = *fin;
+            input_closed_event_ = true;
+            fin_ack_ = Proof{packet.number, now};
+        }
         received_total_ = admission->total;
         deliver_data(packet, *admission);
+        complete_fin(now);
     }
 
     /**
@@ -263,33 +332,80 @@ namespace transport
         {
             if (const auto *credit = std::get_if<Credit>(&frame))
                 peer_credit_ = maximum(peer_credit_, *credit);
+            if (const auto *fragment = std::get_if<Fragment>(&frame))
+            {
+                deliver_fragment(*fragment, packet.number, admission);
+                continue;
+            }
             auto *data = std::get_if<Data>(&frame);
             if (!data)
                 continue;
             if (!reliable(data->channel))
-                deliver_unreliable(*data, packet.number);
-            else if (admission.unique[index(data->channel)].erase(data->sequence))
-                deliver_reliable(*data, packet.number);
+            {
+                if (!remote_fin_)
+                    deliver_unreliable(*data, packet.number);
+            }
+            else if (const MessageId id{data->channel, data->sequence}; admission.unique.erase(id))
+                complete_reliable(id, inbox_.store_reliable(id.channel, packet.number, data->payload));
         }
     }
 
-    /**
-     * Deduplicates and stores a reliable message, then makes it available to
-     * the application immediately or in reliable-ordered sequence as required.
-     */
-    void Peer::deliver_reliable(Data &data, Number pn)
+    bool Peer::matches_fin(const Fin &fin) const
     {
-        const auto slot = inbox_.store_reliable(data.channel, pn, data.payload);
-        auto &next = next_expected_[index(data.channel)];
-        if (data.channel == Channel::ReliableUnordered)
+        // The sender waits for ACKs before FIN. Any gap or buffered sequence above
+        // its declared end therefore signals a protocol violation.
+        return !remote_fin_ && fin.end[0] == next_expected_[0] && fin.end[1] == next_expected_[1] &&
+               assemblies_.empty() && unordered_.none() &&
+               std::ranges::none_of(ordered_, [](const auto &slot) { return slot.has_value(); });
+    }
+
+    bool Peer::received_message(MessageId id) const
+    {
+        const auto slot = id.sequence % reliable_sequence_window;
+        return id.sequence < next_expected_[index(id.channel)] ||
+               (id.channel == Channel::ReliableOrdered ? ordered_[slot].has_value() : unordered_.test(slot));
+    }
+
+    void Peer::deliver_fragment(const Fragment &fragment, Number pn, Admission &admission)
+    {
+        const MessageId id{fragment.channel, fragment.sequence};
+        if (received_message(id))
+            return;
+        auto entry = assemblies_.find(id);
+        if (entry == assemblies_.end())
+        {
+            // Allocate metadata before reserving a slot so allocation failure leaves no orphan slot.
+            entry = assemblies_.try_emplace(id).first;
+            entry->second.slot = inbox_.reserve_reliable(id.channel, pn, fragment.total);
+            entry->second.total = fragment.total;
+            admission.unique.erase(id);
+        }
+        auto &assembly = entry->second;
+        if (assembly.received.test(fragment.index))
+            return;
+        inbox_.write_reliable(assembly.slot, fragment.index * fragment_bytes, fragment.payload);
+        assembly.received.set(fragment.index);
+        if (assembly.received.count() == fragment_count(assembly.total))
+        {
+            const auto slot = assembly.slot;
+            assemblies_.erase(entry);
+            complete_reliable(id, slot);
+        }
+    }
+
+    // Complete messages enter the same channel ordering path regardless of their wire representation.
+    void Peer::complete_reliable(MessageId id, Inbox::SlotId slot)
+    {
+        auto &next = next_expected_[index(id.channel)];
+        if (id.channel == Channel::ReliableUnordered)
         {
             inbox_.make_ready(slot);
-            unordered_.set(data.sequence % reliable_sequence_window);
+            unordered_.set(id.sequence % reliable_sequence_window);
             while (next <= last_number && unordered_.test(next % reliable_sequence_window))
                 unordered_.reset(next++ % reliable_sequence_window);
             return;
         }
-        ordered_[data.sequence % reliable_sequence_window] = slot;
+        ordered_[id.sequence % reliable_sequence_window] = slot;
         while (next <= last_number && ordered_[next % reliable_sequence_window])
         {
             auto &queued = ordered_[next++ % reliable_sequence_window];
@@ -333,6 +449,8 @@ namespace transport
             inbox_.release_storage();
         return delivery;
     }
+
+    bool Peer::take_input_closed() { return std::exchange(input_closed_event_, false); }
 
     bool Peer::take_connected() { return std::exchange(connected_event_, false); }
 

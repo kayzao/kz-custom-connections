@@ -510,6 +510,11 @@ private:
                 event_cursor_ = cid;
                 return MessageReceived{handle, data->channel, data->packet_number, std::move(data->payload)};
             }
+            if (entry.peer.take_input_closed())
+            {
+                event_cursor_ = cid;
+                return PeerInputClosed{handle};
+            }
             if (const auto closed = entry.peer.take_disconnected())
             {
                 event_cursor_ = cid;
@@ -567,6 +572,8 @@ bool Endpoint::send_message(PeerHandle peer, Channel channel, std::span<const st
 {
     return impl_->peer(peer).queue(channel, payload, Clock::now());
 }
+
+void Endpoint::finish_sending(PeerHandle peer) { impl_->peer(peer).finish_sending(Clock::now()); }
 
 void Endpoint::disconnect(PeerHandle peer) { impl_->peer(peer).disconnect(Clock::now()); }
 

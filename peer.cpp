@@ -68,13 +68,15 @@ namespace transport
     bool Peer::can_send() const
     {
         return (phase_ == Phase::Established || phase_ == Phase::Unconfirmed) &&
-               !finished_ && !remote_closed_ && !flush_deadline_ && !close_deadline_;
+               !finished_ && !remote_closed_ && !flush_deadline_ && !close_deadline_ && !fin_send_;
     }
 
     /** Validates and queues an application message; returns false when bounded local queue capacity is full. */
     bool Peer::queue(Channel channel, std::span<const std::uint8_t> payload, Time now)
     {
-        if (index(channel) >= channels || payload.empty() || payload.size() > message_limit(channel))
+        if (index(channel) >= channels || payload.empty() ||
+            payload.size() > (reliable(channel) ? reliable_message_limit : message_limit(channel)) ||
+            (reliable(channel) && payload.size() > remote_.byte_credit))
             throw std::length_error("invalid channel or application message size");
         if (!can_send())
             throw std::logic_error("peer cannot accept application sends");
@@ -119,16 +121,37 @@ namespace transport
                 if (pending != reliable_.end())
                     pending->second.retry = true;
             }
+            for (const auto &id : packet.fragments)
+            {
+                const auto entry = reliable_.find(id.message);
+                if (entry != reliable_.end() && !entry->second.acked_fragments.test(id.index))
+                    entry->second.retry_fragments.set(id.index);
+            }
             if (packet.credit && !covers(acknowledged_credit_, *packet.credit))
                 schedule_credit(now);
         }
     }
 
-    /** Stops accepting new sends and starts a bounded flush period before sending FIN. */
-    void Peer::disconnect(Time now)
+    void Peer::finish_sending(Time now)
     {
         if (!can_send())
             return;
+        fin_send_.emplace();
+        flush_deadline_ = now + flush_timeout;
+    }
+
+    void Peer::complete_fin(Time now)
+    {
+        if (fin_send_ && fin_send_->acknowledged && fin_ack_submitted_ && !close_deadline_)
+            finish(Failure::None, now);
+    }
+
+    /** Starts a bounded reliable flush before closing the entire connection. */
+    void Peer::disconnect(Time now)
+    {
+        if (!can_send() && (!fin_send_ || finished_ || remote_closed_ || close_deadline_))
+            return;
+        fin_send_.reset();
         flush_deadline_ = now + flush_timeout;
         // Unreliable messages that were never submitted do not delay graceful shutdown.
         for (unsigned ch = reliable_channels; ch < channels; ++ch)
@@ -185,6 +208,10 @@ namespace transport
             inbox_.release(*slot);
             slot.reset();
         }
+        incomplete = incomplete || !assemblies_.empty();
+        for (const auto &[id, assembly] : assemblies_)
+            inbox_.release(assembly.slot);
+        assemblies_.clear();
         unordered_.reset();
         disconnected_event_ = Disconnection{failure, incomplete};
         for (auto &queue : outgoing_)
@@ -245,7 +272,8 @@ namespace transport
             fail(Failure::IdleTimeout, now);
             return;
         }
-        if (close_deadline_ && now >= *close_deadline_)
+        if ((close_deadline_ && now >= *close_deadline_) ||
+            (fin_send_ && fin_send_->deadline && now >= *fin_send_->deadline))
         {
             fail(Failure::CloseTimeout, now);
             return;
@@ -291,8 +319,19 @@ namespace transport
             fail(Failure::DeliveryTimeout, now);
             return;
         }
-        if (flush_deadline_ && reliable_.empty() && outgoing_[0].empty() && outgoing_[1].empty())
-            start_close(now);
+        const bool reliable_flushed = reliable_.empty() && outgoing_[0].empty() && outgoing_[1].empty();
+        if (flush_deadline_ && reliable_flushed)
+        {
+            if (!fin_send_)
+                start_close(now);
+            else if (queued_messages_ == 0)
+            {
+                // Queued unreliable messages get a send opportunity but require no ACK.
+                flush_deadline_.reset();
+                fin_send_->deadline = now + close_timeout;
+                fin_send_->send_at = now;
+            }
+        }
         schedule_loss(now);
         const auto probe = recovery_.probe_deadline();
         if (probe && now >= *probe && !recovery_.has_room())
@@ -315,6 +354,8 @@ namespace transport
                 earlier(deadline, *flush_deadline_);
             if (close_deadline_)
                 earlier(deadline, *close_deadline_);
+            if (fin_send_ && fin_send_->deadline)
+                earlier(deadline, *fin_send_->deadline);
             if (const auto loss = recovery_.loss_deadline())
                 earlier(deadline, *loss);
             for (const auto &[id, item] : reliable_)
@@ -346,6 +387,8 @@ namespace transport
             consider(std::max(pacing, *credit_deadline_));
         if (close_deadline_)
             consider(std::max(pacing, close_send_at_));
+        if (fin_send_ && fin_send_->deadline)
+            consider(std::max(pacing, fin_send_->send_at));
         if (const auto ack = received_.deadline())
             consider(std::max(now, *ack));
         if (!finished_ && !remote_closed_ && !close_deadline_)

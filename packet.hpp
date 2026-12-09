@@ -2,6 +2,7 @@
 
 #include "channel.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -34,7 +35,7 @@ namespace transport
     inline constexpr std::size_t close_frame_size = frame_header_size + sizeof(std::uint16_t); // Header and reason code.
     inline constexpr std::size_t ping_frame_size = frame_header_size; // PING has an empty body.
     inline constexpr std::size_t max_ack_ranges = 32; // Largest legal range count in one ACK.
-    inline constexpr std::uint8_t wire_version = 2; // Protocol version in both long headers.
+    inline constexpr std::uint8_t wire_version = 3; // Protocol version in both long headers.
     inline constexpr Number no_connection_id = 0; // CONNECT has no remote CID yet. Allocated CIDs are nonzero.
 
     bool reliable(Channel channel);
@@ -94,8 +95,37 @@ namespace transport
         Number sequence; ///< Message sequence on numbered channels; ignored on UnreliableUnordered.
         Bytes payload; ///< Nonempty application message bytes.
     };
-    /** Any frame type supported by the packet codec. */
-    using Frame = std::variant<Data, Ack, Credit, Ping, Close>;
+
+    // Fragment boundaries are fixed so per-message receive state fits in a bounded bitmap.
+    inline constexpr std::size_t fragment_bytes = 1024;
+    inline constexpr std::size_t reliable_message_limit = 256 * 1024;
+    inline constexpr std::size_t max_fragments = reliable_message_limit / fragment_bytes;
+    inline constexpr auto fragment_header_size = frame_header_size + 2 * sizeof(Number) + sizeof(std::uint16_t);
+    static_assert(short_header_size + proof_size + fragment_header_size + fragment_bytes + ping_frame_size
+                  <= datagram_limit); // A full chunk still fits with proof and PTO PING.
+    inline constexpr auto fin_frame_size = frame_header_size + 2 * sizeof(Number);
+
+    constexpr std::size_t fragment_count(std::size_t size)
+    {
+        return (size + fragment_bytes - 1) / fragment_bytes;
+    }
+
+    struct Fragment
+    {
+        Channel channel;
+        Number sequence;
+        Number total; // Full message length, used to reserve credit on first arrival.
+        std::uint16_t index;
+        Bytes payload;
+    };
+
+    struct Fin
+    {
+        std::array<Number, 2> end; // Exclusive SEQ on reliable ordered and reliable unordered.
+        bool operator==(const Fin &) const = default;
+    };
+
+    using Frame = std::variant<Data, Ack, Credit, Ping, Close, Fin, Fragment>;
 
     /** Wire-level packet kinds; RETRY is reserved and rejected by this implementation. */
     enum class Kind : std::uint8_t
