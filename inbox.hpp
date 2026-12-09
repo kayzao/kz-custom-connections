@@ -10,7 +10,7 @@ namespace transport
     struct Delivery
     {
         Channel channel; ///< Channel that determined delivery and reliability behavior.
-        Number packet_number; ///< Packet carrying this message.
+        Number packet_number; ///< Packet supplying the first accepted bytes.
         Bytes payload; ///< Owned message bytes transferred to the application.
     };
 
@@ -19,14 +19,61 @@ namespace transport
     {
     public:
         using SlotId = std::uint32_t;
+
+        /**
+         * Preallocates reliable payload storage, message slots, and ready queue entries.
+         * @param byte_capacity Total bytes reserved for reliable payloads.
+         * @param message_capacity Number of reliable messages that can occupy the inbox at once.
+         */
         Inbox(std::size_t byte_capacity, std::size_t message_capacity);
 
+        /**
+         * Reserves a slot and copies a complete reliable payload into it.
+         * @return A live slot ID. Call make_ready() when the channel allows delivery.
+         * @throws std::logic_error If the reserved reliable capacity is exhausted.
+         */
         SlotId store_reliable(Channel channel, Number pn, std::span<const std::uint8_t> payload);
+
+        /**
+         * Reserves the full byte range and one slot for a reliable message under reassembly.
+         * @param pn Packet number of the first accepted fragment.
+         * @param size Total message size in bytes.
+         * @return A live slot ID that stays valid if the byte pool is compacted.
+         * @throws std::logic_error If the reserved reliable capacity is exhausted.
+         */
+        SlotId reserve_reliable(Channel channel, Number pn, std::size_t size);
+
+        /**
+         * Copies bytes into a live reliable slot at an offset relative to the message.
+         * @throws std::logic_error If the write would extend beyond the reserved message size.
+         */
+        void write_reliable(SlotId slot, std::size_t offset, std::span<const std::uint8_t> payload);
+
+        /** Appends a completed reliable slot to the delivery queue. Call once per slot. */
         void make_ready(SlotId slot);
+
+        /** Moves an unreliable message into the ready queue, or returns false if its separate allowance is full. */
         bool push_unreliable(Delivery delivery);
+
+        /**
+         * Returns a reliable slot and its byte range to the pool.
+         * The slot must have no remaining references in the ready queue after the current operation.
+         */
         void release(SlotId slot);
+
+        /**
+         * Removes the oldest ready message and returns its owned payload, or returns no value if empty.
+         * Copies reliable bytes out of the pool before releasing the slot. Moves unreliable bytes directly.
+         */
         std::optional<Delivery> take();
+
+        /** Returns whether the delivery queue is empty. Incomplete or blocked reliable messages can still occupy slots. */
         bool empty() const { return ready_count_ == 0; }
+
+        /**
+         * Frees backing storage during peer teardown once the ready queue is empty.
+         * Release incomplete assemblies and messages blocked by ordering before calling this.
+         */
         void release_storage();
 
     private:
@@ -44,7 +91,10 @@ namespace transport
         /** Ready queue item: a reliable-pool slot ID or an owned unreliable delivery. */
         using Ready = std::variant<SlotId, Delivery>;
 
+        /** Packs live reliable payloads together to reclaim gaps while preserving their slot IDs. */
         void compact();
+
+        /** Appends at the tail of the ready ring. The caller must ensure a queue entry is available. */
         void push_ready(Ready ready);
 
         Bytes storage_;

@@ -67,6 +67,12 @@ struct MessageReceived
     std::vector<std::uint8_t> payload; ///< Owned application payload bytes.
 };
 /** Endpoint event emitted when a peer finishes or fails its connection. */
+// All preceding reliable messages in this direction have been delivered as events.
+struct PeerInputClosed
+{
+    PeerHandle peer;
+};
+
 struct PeerDisconnected
 {
     PeerHandle peer; ///< Disconnected peer handle.
@@ -74,7 +80,7 @@ struct PeerDisconnected
     bool incomplete_receive; ///< Whether an ordered reliable receive gap remained unresolved.
 };
 /** Event alternatives returned by Endpoint::service_for(). */
-using EndpointEvent = std::variant<PeerConnected, MessageReceived, PeerDisconnected>;
+using EndpointEvent = std::variant<PeerConnected, MessageReceived, PeerDisconnected, PeerInputClosed>;
 
 // Public API for the Application-driven, single-threaded UDP transport. service_for() drives all timers and I/O.
 class Endpoint
@@ -97,6 +103,8 @@ public:
     PeerHandle connect(Ipv4Address destination);
     // Returns false on send-queue backpressure. A true result means queued locally.
     bool send_message(PeerHandle peer, Channel channel, std::span<const std::uint8_t> payload);
+    // Flush this sending direction and keep receiving until the peer finishes its own.
+    void finish_sending(PeerHandle peer);
     void disconnect(PeerHandle peer);
     // Services the endpoint by processing incoming datagrams, updating peer states, and generating events. It runs until the specified timeout is reached or an event occurs.
     std::optional<EndpointEvent> service_for(std::chrono::milliseconds timeout);

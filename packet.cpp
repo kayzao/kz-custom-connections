@@ -34,7 +34,9 @@ namespace transport
             Ack = 1,
             Credit = 2,
             Ping = 3,
-            Close = 4
+            Close = 4,
+            Fin = 5,
+            Fragment = 6
         };
 
         // Returns the frame type corresponding to the given template parameter T, which must be one of the frame types defined in the protocol, checked at compile-time.
@@ -49,10 +51,14 @@ namespace transport
                 return FrameType::Credit;
             else if constexpr (std::is_same_v<T, Ping>)
                 return FrameType::Ping;
+            else if constexpr (std::is_same_v<T, Close>)
+                return FrameType::Close;
+            else if constexpr (std::is_same_v<T, Fin>)
+                return FrameType::Fin;
             else
             {
-                static_assert(std::is_same_v<T, Close>);
-                return FrameType::Close;
+                static_assert(std::is_same_v<T, Fragment>);
+                return FrameType::Fragment;
             }
         }
 
@@ -141,6 +147,20 @@ namespace transport
                 data.payload.assign(payload.begin(), payload.end());
                 return data;
             }
+            if (type == FrameType::Fragment)
+            {
+                Fragment fragment{channel, 0, 0, 0, {}};
+                if (!reliable(channel) || !body.read(fragment.sequence) || !body.read(fragment.total) ||
+                    !body.read(fragment.index) || fragment.total <= message_limit(channel) ||
+                    fragment.total > reliable_message_limit || fragment.index >= fragment_count(fragment.total))
+                    return std::nullopt;
+                const auto offset = fragment.index * fragment_bytes;
+                const auto payload = body.remaining();
+                if (payload.size() != std::min(fragment_bytes, fragment.total - offset))
+                    return std::nullopt;
+                fragment.payload.assign(payload.begin(), payload.end());
+                return fragment;
+            }
             if (channel != control_channel)
                 return std::nullopt;
             switch (type)
@@ -175,6 +195,13 @@ namespace transport
                 if (body.remaining().empty())
                     return Ping{};
                 break;
+            case FrameType::Fin:
+            {
+                Fin end{};
+                if (size == fin_frame_size - frame_header_size && body.read(end.end[0]) && body.read(end.end[1]))
+                    return end;
+                break;
+            }
             case FrameType::Close:
             {
                 Close close{};
@@ -192,7 +219,8 @@ namespace transport
         void encode_frame(Bytes &bytes, const Frame &frame)
         {
             const auto *data = std::get_if<Data>(&frame);
-            const auto channel = static_cast<std::uint8_t>(data ? data->channel : control_channel);
+            const auto *fragment = std::get_if<Fragment>(&frame);
+            const auto channel = static_cast<std::uint8_t>(data ? data->channel : fragment ? fragment->channel : control_channel);
             std::visit([&](const auto &value)
                        {
                 // T is the type held by the variant of the frame, decay it to remove references and cv-qualifiers
@@ -223,25 +251,33 @@ namespace transport
                     append(bytes, value.bytes);
                     append(bytes, value.messages);
                 }
-                else if constexpr (std::is_same_v<T, Close>) append(bytes, value.reason); }, frame);
+                else if constexpr (std::is_same_v<T, Close>) append(bytes, value.reason);
+                else if constexpr (std::is_same_v<T, Fin>)
+                {
+                    for (const auto end : value.end) append(bytes, end);
+                }
+                else if constexpr (std::is_same_v<T, Fragment>)
+                {
+                    append(bytes, value.sequence);
+                    append(bytes, value.total);
+                    append(bytes, value.index);
+                    bytes.insert(bytes.end(), value.payload.begin(), value.payload.end());
+                } }, frame);
         }
     } // namespace
 
-    // Returns if given channel enforces reliability or not
     /** Returns whether a channel provides reliable message delivery. */
     bool reliable(Channel channel)
     {
         return channel == Channel::ReliableOrdered || channel == Channel::ReliableUnordered;
     }
 
-    // Returns if given channel enforces reliability or sequencing using seqnum
     /** Returns whether DATA on the channel carries a message sequence number. */
     bool numbered(Channel channel) { return channel != Channel::UnreliableUnordered; }
 
     /** Returns the DATA frame overhead for a numbered or unnumbered channel. */
     std::size_t data_header_size(Channel channel) { return numbered(channel) ? numbered_data_header_size : frame_header_size; }
 
-    // Keep enough room for handshake proof even before the connection is confirmed.
     /** Returns the largest payload that fits one datagram with header, handshake proof reserve, and DATA overhead. */
     std::size_t message_limit(Channel channel) { return datagram_limit - short_header_size - proof_size - data_header_size(channel); }
 
@@ -252,7 +288,6 @@ namespace transport
                                    { return r.first <= pn && pn <= r.last; });
     }
 
-    // Returns wire size of given frame in bytes, based on its channel if `Data` and payload.
     /** Returns the encoded wire size of a frame, including its three-byte frame header. */
     std::size_t frame_size(const Frame &frame)
     {
@@ -263,10 +298,11 @@ namespace transport
             else if constexpr (std::is_same_v<T, Ack>) return ack_base_size + ack_range_size * value.ranges.size();
             else if constexpr (std::is_same_v<T, Credit>) return credit_frame_size;
             else if constexpr (std::is_same_v<T, Close>) return close_frame_size;
+            else if constexpr (std::is_same_v<T, Fin>) return fin_frame_size;
+            else if constexpr (std::is_same_v<T, Fragment>) return fragment_header_size + value.payload.size();
             else return ping_frame_size; }, frame);
     }
 
-    // Returns total size of given packet, based on its contained frames and kind
     /** Returns the encoded size of a packet header plus all of its encoded frames. */
     std::size_t packet_size(const Packet &packet)
     {

@@ -50,6 +50,12 @@ namespace transport
         auto operator<=>(const MessageId &) const = default;
     };
 
+    struct FragmentId
+    {
+        MessageId message;
+        std::uint16_t index;
+    };
+
     /** Sent packet record used for ACK processing, loss detection, and congestion accounting. */
     struct Transmission
     {
@@ -58,6 +64,7 @@ namespace transport
         std::size_t bytes; ///< Full protocol packet size charged to bytes in flight.
         std::vector<MessageId> messages; ///< Reliable messages carried by this packet.
         std::optional<Credit> credit; ///< Credit snapshot carried by this packet, if any.
+        std::vector<FragmentId> fragments{}; ///< Individual reliable chunks carried by this packet.
     };
 
     /** Per-peer sent-packet ledger, RTT estimator, loss detector, pacer, and NewReno state. */

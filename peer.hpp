@@ -18,7 +18,7 @@ namespace transport
     struct Disconnection
     {
         Failure failure; ///< Why the peer disconnected; None means a graceful close.
-        bool incomplete_receive; ///< True if reliable ordered input ended with an unresolved sequence gap.
+        bool incomplete_receive; ///< True if buffered reliable input could not be completed.
     };
 
     /** Candidate packet prepared for socket submission, with send-path bookkeeping flags. */
@@ -33,29 +33,73 @@ namespace transport
     class Peer
     {
     public:
+        /** Creates a client peer ready to send CONNECT with the given local CID and receive parameters. */
         explicit Peer(Number local, Time now, Parameters parameters = {});
+
+        /** Creates a server peer from a validated CONNECT and records the request for acknowledgment. */
         Peer(Number local, const Packet &connect, Time now, Parameters parameters = {});
 
+        /** Returns the CID used to route incoming packets to this peer. */
         Number local_id() const { return local_id_; }
+
+        /** Returns the destination CID for outgoing packets, or zero before the remote CID is known. */
         Number remote_id() const { return remote_id_; }
+
+        /** Reports whether the connection state allows new application sends. Queue capacity is checked separately. */
         bool can_send() const;
+
+        /**
+         * Copies an application message into its channel's send queue.
+         * @return True if queued, or false if the local byte or message budget is full.
+         * @throws std::length_error If the channel or payload size is invalid.
+         * @throws std::logic_error If the connection state disallows new sends.
+         */
         bool queue(Channel channel, std::span<const std::uint8_t> payload, Time now);
+
+        /** Starts a whole-connection close. Discards unsent unreliable data and flushes reliable data before CLOSE. */
         void disconnect(Time now);
+
+        /** Stops accepting new sends and starts flushing queued messages before FIN. Input remains open. */
+        void finish_sending(Time now);
+
+        /** Consumes the pending input-closed notification, if any. The endpoint drains ready deliveries first. */
+        bool take_input_closed();
+
+        /** Records a terminal failure and schedules a CLOSE when the connection can still signal it. */
         void fail(Failure failure, Time now);
 
+        /** Processes a decoded packet already routed to this peer using the supplied receive time. */
         void receive(Packet packet, Time now);
+
+        /** Advances timeouts, loss recovery, and shutdown state. The caller supplies the current time. */
         void tick(Time now);
+
+        /** Builds the next eligible packet without spending credit, consuming its packet number, or changing queues. */
         std::optional<Outbound> prepare(Time now) const;
+
+        /**
+         * Commits a prepared packet after successful socket submission.
+         * Records packet and message numbers, newly spent credit, ACKs, and recovery state as applicable.
+         */
         void submitted(const Outbound &outbound, Time now);
+
+        /** Returns the next deadline that needs service. While the socket is blocked, considers timers only. */
         std::optional<Time> wakeup(Time now, bool send_blocked) const;
 
+        /** Consumes the pending connection-established notification, if any. */
         bool take_connected();
+
+        /** Takes the oldest ready message and schedules a credit update if reliable storage was freed. */
         std::optional<Delivery> take_delivery(Time now);
+
+        /** Takes the pending terminal status once, including whether reliable input was left incomplete. */
         std::optional<Disconnection> take_disconnected();
+
+        /** Reports whether shutdown, the drain interval, and pending deliveries and terminal status are complete. */
         bool can_retire(Time now) const;
 
     private:
-        static constexpr unsigned channels = 4; // All four v0.2 wire channel IDs are allocated.
+        static constexpr unsigned channels = 4; // All four wire channel IDs are allocated.
         static constexpr unsigned reliable_channels = 2; // Reliable channels occupy the first two slots.
         static constexpr std::size_t reliable_sequence_window = 4096; // Maximum outstanding span per reliable channel.
         static constexpr std::size_t ack_budget = 32; // Standalone ACK allowance per ack_only_period.
@@ -66,9 +110,16 @@ namespace transport
         static constexpr auto retry_backoff_factor = 2; // Double the wait after each retransmission.
         static constexpr auto accept_response_interval = 1s; // Throttle replies to duplicate CONNECT requests.
         static constexpr auto last_number = std::numeric_limits<Number>::max(); // Final representable wire PN or SEQ.
+        /** Converts a valid channel to its per-channel array index. */
         static unsigned index(Channel channel) { return static_cast<unsigned>(channel); }
+
+        /** Merges cumulative credit grants by taking the larger byte and message limits independently. */
         static Credit maximum(Credit a, Credit b);
+
+        /** Reports whether both the byte and message limits cover the given usage. */
         static bool covers(Credit limit, Credit used);
+
+        /** Reports whether the packet contains a frame other than an ACK. */
         static bool eliciting(const Packet &packet);
 
         /** Per-peer handshake lifecycle. */
@@ -97,38 +148,128 @@ namespace transport
         {
             Bytes bytes; ///< Payload retained for retransmission.
             Time committed_at; ///< Time first committed to a successfully sent packet.
-            bool retry = false; ///< Set when loss detection makes this message eligible to resend.
+            bool retry = false; ///< Whole DATA retry flag.
+            std::size_t next_fragment = 0;
+            std::bitset<max_fragments> retry_fragments{};
+            std::bitset<max_fragments> acked_fragments{};
         };
+        struct Assembly
+        {
+            Inbox::SlotId slot;
+            Number total;
+            std::bitset<max_fragments> received{};
+        };
+
+        struct FinSend
+        {
+            std::optional<Time> deadline; // Starts after the local reliable flush.
+            Time send_at{};
+            Duration backoff = initial_retry_interval;
+            std::set<Number> sent;
+            bool acknowledged = false;
+        };
+
         /** Staged result of packet validation, committed only after all reliable credit checks pass. */
         struct Admission
         {
             Credit total; ///< Proposed cumulative received reliable bytes and messages.
-            std::array<std::set<Number>, reliable_channels> unique; ///< New SEQs per reliable channel in this packet.
+            std::map<MessageId, std::size_t> unique; ///< Full sizes of new messages admitted in this packet.
         };
 
+        /** Handles CONNECT or CONNECT_ACCEPT, validating the handshake state and recording proof as needed. */
         void receive_long(const Packet &packet, Time now);
+
+        /** Validates and admits SHORT frames before updating packet history, processing ACKs, or delivering input. */
         void receive_short(Packet packet, Time now);
+
+        /** Applies the remote receive parameters, starts idle timing, and queues the connected notification. */
         void establish(const Parameters &parameters, Time now);
+
+        /** Reports whether an ACK covers a packet number submitted for the current handshake. */
         bool handshake_ack(std::span<const Ack> acks) const;
+
+        /** Stages credit for new reliable messages in the packet. Fails the peer if the packet violates receive limits. */
         std::optional<Admission> admit(const Packet &packet, Time now);
+
+        /** Applies admitted credit updates and delivers DATA or FRAGMENT frames according to their channels. */
         void deliver_data(Packet &packet, Admission &admission);
-        void deliver_reliable(Data &data, Number pn);
+
+        /** Reports whether a reliable message is complete, including one still waiting for an earlier sequence. */
+        bool received_message(MessageId id) const;
+
+        /** Reserves space on first arrival, copies a new chunk, and passes completed assemblies to channel delivery. */
+        void deliver_fragment(const Fragment &fragment, Number pn, Admission &admission);
+
+        /** Promotes a completed reliable slot to ready immediately or after the ordered sequence gap is filled. */
+        void complete_reliable(MessageId id, Inbox::SlotId slot);
+
+        /** Checks that a first FIN declares the exact end of both reliable channels with no pending gaps or assemblies. */
+        bool matches_fin(const Fin &fin) const;
+
+        /** Finishes directional shutdown after the local FIN is ACKed and the remote FIN's ACK has been submitted. */
+        void complete_fin(Time now);
+
+        /** Offers best-effort DATA to the inbox, discarding stale sequenced messages and arrivals that exceed capacity. */
         void deliver_unreliable(Data &data, Number pn);
+
+        /** Applies ACKs to shutdown, reliable data, recovery, and credit tracking, then checks for newly detected loss. */
         void acknowledge(std::span<const Ack> acks, Time now);
+
+        /** Schedules an ACK of a remote CLOSE and updates terminal state, including simultaneous close and drain. */
         void receive_close(Close close, Number pn, Time now);
+
+        /** Records terminal status, frees unfinished work, and preserves ready deliveries and drain state. */
         void finish(Failure failure, Time now);
+
+        /** Leaves the flush phase and arms the timeout and retry schedule for terminal CLOSE. */
         void start_close(Time now);
 
+        /** Builds an initial or repeated handshake packet when its send conditions are met. */
         std::optional<Outbound> prepare_long(Time now) const;
+
+        /** Builds the next eligible SHORT using pacing, congestion, frame priority, and packet size limits. */
         std::optional<Outbound> prepare_short(Time now) const;
+
+        /** Builds a due PTO probe with PING and adds outstanding data or credit when space permits. */
         std::optional<Outbound> prepare_probe(Time now) const;
+
+        /** Adds the client's handshake ACK when proof is due or the server has yet to confirm it. */
         void append_proof(Outbound &out, Time now) const;
+
+        /** Packs pending ACK ranges within the remaining byte budget, accounting for ACKs already in the packet. */
         void append_acks(Packet &packet, Time now, std::size_t budget) const;
-        std::optional<Data> next_data(Channel channel, Credit staged, std::size_t budget) const;
+
+        /** Selects a DATA or FRAGMENT frame for a channel within the packet budget and staged credit. */
+        std::optional<Frame> next_data(Channel channel, Credit staged, std::size_t budget) const;
+
+        /** Copies the indexed chunk into a frame if the index is valid and the frame fits the remaining budget. */
+        static std::optional<Fragment> make_fragment(MessageId id, const Bytes &bytes, std::size_t chunk, std::size_t budget);
+
+        /** Moves the queued message into reliable tracking and charges its full credit on first submission. */
+        ReliableSend &begin_reliable(MessageId id, Time now);
+
+        /** Records a submitted fragment, advancing the next unsent chunk or clearing this chunk's retry flag. */
+        void commit_fragment(const Fragment &fragment, Time now);
+
+        /** Marks a chunk acknowledged and retires its message once all chunks have been acknowledged. */
+        void acknowledge_fragment(FragmentId id);
+
+        /** Releases a completed reliable message from the sender's retained byte and message budgets. */
+        void retire_send(MessageId id);
+
+        /** Records a submitted DATA frame, retaining reliable payloads and releasing submitted unreliable payloads. */
         void commit_data(const Data &data, Time now);
+
+        /** Checks sequence availability, staged credit, and reliable send-window space for a new message. */
         bool can_commit(Channel channel, std::size_t bytes, Credit staged) const;
+
+        /** Detects packet loss and makes still-outstanding messages, fragments, and credit updates eligible to retry. */
         void schedule_loss(Time now);
+
+        /** Schedules an unacknowledged credit grant for the earliest applicable send time. */
         void schedule_credit(Time now);
+
+        /** Restarts the idle deadline using the smaller of the local and remote timeout values. */
         void refresh_idle(Time now);
 
         Number local_id_;
@@ -160,6 +301,7 @@ namespace transport
         std::array<std::deque<Queued>, channels> outgoing_;
         std::array<std::uint64_t, channels> sequence_{};
         std::map<MessageId, ReliableSend> reliable_;
+        std::map<MessageId, Assembly> assemblies_; // Full storage is charged on first fragment.
         // Admit at most one window ahead of next_expected_, so live SEQs never alias a slot.
         std::array<std::uint64_t, reliable_channels> next_expected_{};
         std::array<std::optional<Inbox::SlotId>, reliable_sequence_window> ordered_{};
@@ -178,6 +320,12 @@ namespace transport
         Credit acknowledged_credit_{};
         std::optional<Time> credit_deadline_;
         std::deque<Time> ack_only_sent_;
+
+        std::optional<FinSend> fin_send_;
+        std::optional<Fin> remote_fin_;
+        std::optional<Proof> fin_ack_;
+        bool fin_ack_submitted_ = false;
+        bool input_closed_event_ = false;
 
         std::optional<Time> flush_deadline_;
         std::optional<Time> close_deadline_;
