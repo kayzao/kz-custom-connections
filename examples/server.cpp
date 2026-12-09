@@ -1,40 +1,37 @@
-#include <chrono>
+#include "connection.hpp"
+#include "demo_config.hpp"
+
 #include <exception>
 #include <iostream>
-
-#include "connection.hpp"
 
 int main(int argc, char *argv[])
 {
     if (argc > 2)
     {
-        std::cerr << "Usage: receiver [bind-ip]\n";
+        std::cerr << "Usage: custom_server [bind-ip]\n";
         return 1;
     }
-
     try
     {
-        const auto local = Ipv4Address::parse(argc > 1 ? argv[1] : "127.0.0.1", 9000);
-        Endpoint endpoint{local, Endpoint::Mode::Server};
-        std::cout << "Listening on " << local.to_string() << std::endl;
-
-        while (true)
+        Endpoint endpoint{Ipv4Address::parse(argc > 1 ? argv[1] : demo::loopback_ip, demo::server_port), Endpoint::Mode::Server};
+        std::cout << "Listening on " << endpoint.local_address().to_string() << std::endl;
+        for (;;)
         {
-            const auto event = endpoint.service_for(std::chrono::seconds{1});
-            if (!event)
-            {
-                continue;
-            }
+            const auto event = endpoint.service_for(demo::service_interval);
+            if (!event) continue;
             if (const auto *connected = std::get_if<PeerConnected>(&*event))
+                std::cout << "Connected " << connected->peer.address.to_string() << std::endl;
+            else if (const auto *message = std::get_if<MessageReceived>(&*event))
             {
-                std::cout << "Connected peer " << connected->peer.address.to_string() << std::endl;
-                continue;
+                if (!endpoint.send_message(message->peer, message->channel, message->payload))
+                    std::cerr << "Echo send queue full for " << message->peer.address.to_string() << '\n';
             }
-
-            const auto &message = std::get<MessageReceived>(*event);
-            const auto &packet = message.packet;
-            std::cout << packet.source.to_string() << " sequence " << packet.sequence << std::endl;
-            endpoint.send_message(message.peer, packet.payload);
+            else
+            {
+                const auto &closed = std::get<PeerDisconnected>(*event);
+                std::cout << "Closed " << closed.peer.address.to_string() << " ("
+                          << disconnect_reason_name(closed.reason) << ')' << std::endl;
+            }
         }
     }
     catch (const std::exception &error)
