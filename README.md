@@ -1,8 +1,8 @@
 # Custom protocol over UDP
 
-The current wire format is v0.2 (wire version `2`). It supports multiple IPv4
+The current wire format uses version `3`. It supports multiple IPv4
 peers, four delivery modes, packet ACK ranges, reliable retries, receiver credit,
-paced congestion control, and graceful close. See the [wire format and code
+paced congestion control, reliable fragmentation, and directional graceful close. See the [wire format and code
 map](docs/current_protocol.md).
 
 ```sh
@@ -17,8 +17,9 @@ another. The client defaults to reliable ordered. Pass `ro`, `ru`, `uu`, or
 
 For a fixed, argument-free example, run `./build/simple_server` and
 `./build/simple_client` in separate terminals. The client sends one message on
-each channel. After receiving all four echoes, it sends a reliable shutdown
-confirmation; the server then flushes and closes the connection gracefully.
+each channel, then calls `finish_sending()`. The server echoes the messages and
+finishes its own sending direction after receiving `PeerInputClosed`. The
+unreliable echoes are best effort.
 
 ```sh
 ./build/custom_client 127.0.0.1 hello ru
@@ -33,3 +34,7 @@ The application starts a connection with `Endpoint::connect()`, waits for
 `PeerConnected` via `service_for()`, and queues a message with `send_message()`.
 Keep calling `service_for()` to drive I/O and timers. Taking a reliable
 `MessageReceived` event returns its payload byte and slot credit to the peer.
+
+Reliable messages may be up to 256 KiB, subject to the remote peer's initial
+byte credit. Unreliable messages still need to fit one datagram. The maximum
+UDP payload remains 1,200 bytes.
