@@ -314,16 +314,16 @@ namespace transport
 
         Credit sent_total_{};
         Credit peer_credit_{};
-        Credit received_total_{};
+        Credit received_total_{}; // Tracks the total reliable bytes and messages received from the peer, including those still in the inbox.
         Credit local_credit_{};
         Credit advertised_credit_{};
         Credit acknowledged_credit_{};
         std::optional<Time> credit_deadline_;
         std::deque<Time> ack_only_sent_;
 
-        std::optional<FinSend> fin_send_;
-        std::optional<Fin> remote_fin_;
-        std::optional<Proof> fin_ack_;
+        std::optional<FinSend> fin_send_; // Tracks the local FIN's send and retry state.
+        std::optional<Fin> remote_fin_; // Tracks the remote FIN's receive state, including the exclusive end of both reliable channels.
+        std::optional<Proof> fin_ack_; // Tracks the remote FIN's ACK state, including the packet number and arrival time of the first ACK.
         bool fin_ack_submitted_ = false;
         bool input_closed_event_ = false;
 
@@ -335,9 +335,9 @@ namespace transport
         Failure close_reason_ = Failure::None;
         std::optional<Time> drain_deadline_;
         std::optional<Proof> close_ack_;
-        bool remote_closed_ = false;
-        bool local_close_acked_ = false;
-        bool finished_ = false;
+        bool remote_closed_ = false; // Peer has sent CLOSE, full connection shutdown
+        bool local_close_acked_ = false; // Peer has ACKed our CLOSE, full connection shutdown
+        bool finished_ = false; // Peer has finished shutdown
         std::optional<Disconnection> disconnected_event_;
     };
 } // namespace transport

@@ -119,6 +119,7 @@ namespace transport
         Bytes payload;
     };
 
+    // FIN control frame carrying the exclusive end sequence number for reliable ordered and reliable unordered channels.
     struct Fin
     {
         std::array<Number, 2> end; // Exclusive SEQ on reliable ordered and reliable unordered.
