@@ -26,11 +26,10 @@ int main(int argc, char *argv[])
                 if (!endpoint.send_message(message->peer, message->channel, message->payload))
                     std::cerr << "Echo send queue full for " << message->peer.address.to_string() << '\n';
             }
-            else
+            else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
             {
-                const auto &closed = std::get<PeerDisconnected>(*event);
-                std::cout << "Closed " << closed.peer.address.to_string() << " ("
-                          << disconnect_reason_name(closed.reason) << ')' << std::endl;
+                std::cout << "Closed " << closed->peer.address.to_string() << " ("
+                          << disconnect_reason_name(closed->reason) << ')' << std::endl;
             }
         }
     }

@@ -71,7 +71,7 @@ void wire_format()
 {
     const Packet connect{Kind::Connect, 0, 0, 100};
     auto encoded = encode(connect);
-    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 2, "CONNECT wire layout");
+    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 3, "CONNECT wire layout");
     check(decode(encoded).has_value(), "CONNECT round trip");
     encoded[0] |= 1;
     check(!decode(encoded), "reserved prefix bit accepted");
@@ -329,6 +329,115 @@ void close_retries_and_receive_retention()
           "CLOSE handshake did not finish cleanly");
 }
 
+void fragmented_half_close()
+{
+    Pair pair;
+    pair.establish();
+    Bytes request(fragment_bytes * 3 + 19);
+    for (std::size_t i = 0; i < request.size(); ++i)
+        request[i] = static_cast<std::uint8_t>(i / 11);
+
+    check(pair.client.queue(Channel::ReliableOrdered, request, pair.now), "queue large request");
+    pair.client.finish_sending(pair.now);
+    check(!pair.client.can_send(), "finish still accepts sends");
+    bool lost_first_chunk = false;
+    bool retried_first_chunk = false;
+    bool lost_fin = false;
+    bool lost_fin_ack = false;
+    bool saw_request = false;
+    bool saw_reply = false;
+    bool saw_client_eof = false;
+    bool saw_server_eof = false;
+    bool client_closed = false;
+    bool server_closed = false;
+    std::optional<Number> server_fin;
+
+    for (int step = 0; step < 5000 && !(client_closed && server_closed); ++step, pair.now += 1ms)
+    {
+        pair.client.tick(pair.now);
+        pair.server.tick(pair.now);
+        if (const auto out = pair.client.prepare(pair.now))
+        {
+            pair.client.submitted(*out, pair.now);
+            check(packet_size(out->packet) <= datagram_limit, "fragment exceeded datagram budget");
+            bool drop = false;
+            if (const auto *chunk = frame<Fragment>(out->packet); chunk && chunk->index == 0)
+            {
+                if (!lost_first_chunk)
+                    drop = lost_first_chunk = true;
+                else
+                    retried_first_chunk = true;
+            }
+            if (frame<Fin>(out->packet) && !lost_fin)
+                drop = lost_fin = true;
+            const auto *ack = frame<Ack>(out->packet);
+            if (server_fin && ack && ack->covers(*server_fin) && !lost_fin_ack)
+                drop = lost_fin_ack = true;
+            if (!drop)
+                deliver(pair.server, *out, pair.now);
+        }
+        if (const auto out = pair.server.prepare(pair.now))
+        {
+            pair.server.submitted(*out, pair.now);
+            if (frame<Fin>(out->packet))
+                server_fin = out->packet.number;
+            deliver(pair.client, *out, pair.now);
+        }
+        if (const auto data = pair.server.take_delivery(pair.now))
+        {
+            check(!saw_request && data->payload == request, "fragmented ordered message arrived incomplete or twice");
+            saw_request = true;
+        }
+        if (pair.server.take_input_closed())
+        {
+            check(saw_request && !saw_client_eof && pair.server.can_send(), "client FIN ended the server sending direction");
+            saw_client_eof = true;
+            check(pair.server.queue(Channel::ReliableUnordered, request, pair.now), "queue large reply after client FIN");
+            pair.server.finish_sending(pair.now);
+        }
+        if (const auto data = pair.client.take_delivery(pair.now))
+        {
+            check(!saw_reply && data->payload == request, "fragmented unordered reply arrived incomplete or twice");
+            saw_reply = true;
+        }
+        if (pair.client.take_input_closed())
+        {
+            check(saw_reply && !saw_server_eof, "server FIN preceded reply or emitted twice");
+            saw_server_eof = true;
+        }
+        if (const auto closed = pair.client.take_disconnected())
+        {
+            check(closed->failure == Failure::None, "unexpected client shutdown failure");
+            client_closed = true;
+        }
+        if (const auto closed = pair.server.take_disconnected())
+        {
+            check(closed->failure == Failure::None, "unexpected server shutdown failure");
+            server_closed = true;
+        }
+    }
+    check(lost_first_chunk && retried_first_chunk, "fragment retry was not exercised");
+    check(lost_fin && lost_fin_ack && client_closed && server_closed, "FIN loss recovery did not complete");
+}
+
+void fragmented_credit_reservation()
+{
+    Parameters limits;
+    limits.byte_credit = fragment_bytes * 2;
+    limits.message_credit = 1;
+    Pair pair(limits);
+    pair.establish();
+    // The tail alone must charge the full declared message and reserve its only slot.
+    pair.server.receive(Packet{Kind::Short, 200, 10, 0, {}, {
+        Fragment{Channel::ReliableOrdered, 0, fragment_bytes * 2, 1, Bytes(fragment_bytes, 2)}}}, pair.now);
+    check(!pair.server.take_delivery(pair.now), "partial message escaped the inbox");
+    pair.server.receive(Packet{Kind::Short, 200, 11, 0, {}, {
+        Data{Channel::ReliableUnordered, 0, Bytes{3}}}}, pair.now);
+    const auto closed = pair.server.take_disconnected();
+    check(closed && closed->failure == Failure::FlowControl && closed->incomplete_receive,
+          "partial fragment did not reserve full reliable credit");
+}
+
 void simultaneous_close()
 {
     Pair pair;
@@ -365,6 +474,8 @@ int main()
         receive_storage_reclaims_gaps();
         close_retries_and_receive_retention();
         simultaneous_close();
+        fragmented_half_close();
+        fragmented_credit_reservation();
         std::cout << "Transport simulations passed\n";
     }
     catch (const std::exception &error)

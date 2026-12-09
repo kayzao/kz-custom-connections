@@ -3,12 +3,6 @@
 
 #include <exception>
 #include <iostream>
-#include <string_view>
-
-namespace
-{
-    constexpr std::string_view done_message = "done"; // Matches the client's application-level shutdown confirmation.
-}
 
 int main()
 {
@@ -30,14 +24,6 @@ int main()
             }
             else if (const auto *message = std::get_if<MessageReceived>(&*event))
             {
-                const std::string_view payload{reinterpret_cast<const char *>(message->payload.data()), message->payload.size()};
-                if (message->channel == Channel::ReliableOrdered && payload == done_message)
-                {
-                    std::cout << "Received shutdown confirmation; flushing and closing\n";
-                    endpoint.disconnect(message->peer);
-                    continue;
-                }
-
                 std::cout << "Received: ";
                 std::cout.write(reinterpret_cast<const char *>(message->payload.data()),
                                 static_cast<std::streamsize>(message->payload.size()));
@@ -47,10 +33,14 @@ int main()
                 if (!endpoint.send_message(message->peer, message->channel, message->payload))
                     std::cerr << "Echo queue is full\n";
             }
-            else
+            else if (const auto *eof = std::get_if<PeerInputClosed>(&*event))
             {
-                const auto &closed = std::get<PeerDisconnected>(*event);
-                std::cout << "Client disconnected (" << disconnect_reason_name(closed.reason) << ")\n";
+                // All ready messages have already passed through the echo handler.
+                endpoint.finish_sending(eof->peer);
+            }
+            else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
+            {
+                std::cout << "Client disconnected (" << disconnect_reason_name(closed->reason) << ")\n";
             }
         }
     }
