@@ -18,7 +18,9 @@
  */
 namespace transport
 {
+    /** Owned byte sequence used for application payloads and encoded datagrams. */
     using Bytes = std::vector<std::uint8_t>;
+    /** 32-bit wire number used for packet numbers, connection IDs, and message sequences. */
     using Number = std::uint32_t;
 
     inline constexpr std::size_t datagram_limit = 1200; // UDP payload budget including the protocol header.
@@ -40,51 +42,62 @@ namespace transport
     std::size_t data_header_size(Channel channel);
     std::size_t message_limit(Channel channel);
 
+    /** Connection limits exchanged during the handshake and applied by both peers. */
     struct Parameters
     {
-        std::uint16_t max_payload = datagram_limit;
+        std::uint16_t max_payload = datagram_limit; ///< Maximum UDP payload this endpoint accepts.
         static constexpr std::uint32_t default_byte_credit = 256 * 1024; // Reserved reliable payload bytes per peer.
         static constexpr std::uint32_t default_message_credit = 4096; // Reserved reliable message slots per peer.
         static constexpr std::uint32_t default_idle_ms = 30'000; // Idle timeout offered during setup.
 
-        std::uint32_t byte_credit = default_byte_credit;
-        std::uint32_t message_credit = default_message_credit;
-        std::uint32_t idle_ms = default_idle_ms;
+        std::uint32_t byte_credit = default_byte_credit; ///< Cumulative reliable payload-byte capacity offered to the peer.
+        std::uint32_t message_credit = default_message_credit; ///< Cumulative reliable-message capacity offered to the peer.
+        std::uint32_t idle_ms = default_idle_ms; ///< Proposed idle timeout in milliseconds.
         bool operator==(const Parameters &) const = default;
     };
 
+    /** Inclusive packet-number interval carried in an ACK frame. */
     struct Range
     {
-        Number first;
-        Number last;
+        Number first; ///< Lowest acknowledged packet number in the interval.
+        Number last; ///< Highest acknowledged packet number in the interval.
     };
+
+    /** ACK frame containing the receiver delay and descending inclusive ranges of received packet numbers. */
     struct Ack
     {
-        std::uint16_t delay_us;
-        std::vector<Range> ranges;
+        std::uint16_t delay_us; ///< Time from packet arrival to ACK construction, in microseconds.
+        std::vector<Range> ranges; ///< Received PN ranges, highest range first.
         bool covers(Number pn) const;
     };
+
+    /** MAX_CREDIT frame advertising monotonic cumulative reliable receive limits. */
     struct Credit
     {
-        std::uint64_t bytes = 0;
-        std::uint64_t messages = 0;
+        std::uint64_t bytes = 0; ///< Cumulative reliable payload-byte limit.
+        std::uint64_t messages = 0; ///< Cumulative reliable-message limit.
         bool operator==(const Credit &) const = default;
     };
+    /** Empty control frame used to elicit an ACK and demonstrate peer responsiveness. */
     struct Ping
     {
     };
+    /** CLOSE control frame carrying a graceful or error reason code. */
     struct Close
     {
-        std::uint16_t reason;
+        std::uint16_t reason; ///< Zero denotes graceful close; nonzero values represent errors.
     };
+    /** DATA frame with a channel-specific sequence number and application payload. */
     struct Data
     {
-        Channel channel;
-        Number sequence;
-        Bytes payload;
+        Channel channel; ///< Delivery semantics for this message.
+        Number sequence; ///< Message sequence on numbered channels; ignored on UnreliableUnordered.
+        Bytes payload; ///< Nonempty application message bytes.
     };
+    /** Any frame type supported by the packet codec. */
     using Frame = std::variant<Data, Ack, Credit, Ping, Close>;
 
+    /** Wire-level packet kinds; RETRY is reserved and rejected by this implementation. */
     enum class Kind : std::uint8_t
     {
         Connect = 0, // Client handshake request.
@@ -92,14 +105,16 @@ namespace transport
         Short = 2, // Frames on a known destination CID.
         Retry = 3  // Reserved on the wire. This version rejects it.
     };
+
+    /** Decoded or to-be-encoded protocol packet, including kind-specific header fields and frames. */
     struct Packet
     {
-        Kind kind;
-        Number destination;
-        Number number;
-        Number source = no_connection_id; // Short headers omit the source CID.
-        Parameters parameters{};
-        std::vector<Frame> frames{};
+        Kind kind; ///< CONNECT, ACCEPT, or SHORT packet form.
+        Number destination; ///< Receiving endpoint's connection ID; CONNECT uses zero.
+        Number number; ///< Sender's per-connection packet number.
+        Number source = no_connection_id; ///< Sender CID in long headers; SHORT omits this field.
+        Parameters parameters{}; ///< Handshake parameters; present only in long headers.
+        std::vector<Frame> frames{}; ///< Frames encoded after the packet header.
     };
 
     std::size_t frame_size(const Frame &frame);

@@ -42,16 +42,20 @@ namespace
         throw std::system_error(errno, std::generic_category(), operation);
     }
 
+    /** UDP source address paired with its decoded protocol packet, if valid. */
     struct Datagram
     {
-        Ipv4Address source;
-        std::optional<Packet> packet;
+        Ipv4Address source; ///< Address tuple observed by recvmsg().
+        std::optional<Packet> packet; ///< Empty when the datagram was truncated or failed decoding.
     };
 
+    // UDP socket wrapper that provides methods for sending and receiving datagrams, as well as waiting for events on the socket. It handles socket creation, binding, and error handling.
     class UdpSocket
     {
     public:
-        // Creates a non-blocking UDP socket bound to the given local IPv4 address. Throws a std::system_error on failure.
+        /**
+         * Creates a non-blocking UDP socket bound to the given local IPv4 address. Throws a std::system_error on failure.
+         */
         explicit UdpSocket(Ipv4Address local)
         {
             fd_ = socket(AF_INET, SOCK_DGRAM, 0);
@@ -88,7 +92,9 @@ namespace
         UdpSocket(const UdpSocket &) = delete;
         UdpSocket &operator=(const UdpSocket &) = delete;
 
-        // Returns the local IPv4 address of the socket by calling getsockname() and converting the result to an Ipv4Address object. Throws a std::system_error on failure.
+        /**
+         * Returns the local IPv4 address of the socket by calling getsockname() and converting the result to an Ipv4Address object. Throws a std::system_error on failure.
+         */
         Ipv4Address local_address() const
         {
             sockaddr_in address{};
@@ -127,6 +133,7 @@ namespace
             return datagram;
         }
 
+        // Send result enum for UDP socket operations, containing: Submitted, Blocked, TooLarge, and Failed.
         enum class Send
         {
             Submitted,
@@ -135,7 +142,9 @@ namespace
             Failed
         };
 
-        // Sends a datagram to the specified destination address using the provided byte span. Returns a Send enum indicating the result of the send operation.
+        /**
+         * Sends a datagram to the specified destination address using the provided byte span. Returns a Send enum indicating the result of the send operation.
+         */
         Send send(Ipv4Address destination, std::span<const std::uint8_t> bytes) const
         {
             const auto address = socket_address(destination);
@@ -150,7 +159,9 @@ namespace
             return Send::Failed;
         }
 
-        // Waits for events on the socket until the specified deadline, returning the event flags. If blocked is true, it also waits for the socket to be writable. Throws a std::runtime_error if the socket is invalid or a std::system_error on poll errors.
+        /**
+         * Waits for events on the socket until the specified deadline, returning the event flags. If blocked is true, it also waits for the socket to be writable. Throws a std::runtime_error if the socket is invalid or a std::system_error on poll errors.
+         */
         short wait(Time deadline, bool blocked) const
         {
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
@@ -170,7 +181,9 @@ namespace
     };
 } // namespace
 
-// Parses an IPv4 address and port from a string view, returning an Ipv4Address object.
+/**
+ * Parses an IPv4 address and port from a string view, returning an Ipv4Address object.
+ */
 Ipv4Address Ipv4Address::parse(std::string_view ip, std::uint16_t port)
 {
     in_addr address{};
@@ -179,7 +192,9 @@ Ipv4Address Ipv4Address::parse(std::string_view ip, std::uint16_t port)
     return {ntohl(address.s_addr), port};
 }
 
-// Converts the Ipv4Address object to a string representation in the format "IP:port".
+/**
+ * Converts the Ipv4Address object to a string representation in the format "IP:port".
+ */
 std::string Ipv4Address::to_string() const
 {
     const in_addr address{htonl(ip)};
@@ -189,7 +204,9 @@ std::string Ipv4Address::to_string() const
     return std::string(text) + ':' + std::to_string(port);
 }
 
-// Returns a human-readable string describing the given disconnect reason.
+/**
+ * Returns a human-readable string describing the given disconnect reason.
+ */
 std::string_view disconnect_reason_name(DisconnectReason reason)
 {
     switch (reason)
@@ -232,10 +249,14 @@ std::string_view disconnect_reason_name(DisconnectReason reason)
 class Endpoint::Impl
 {
 public:
-    // Creates a new Endpoint::Impl instance with the specified local IPv4 address and mode (Client or Server). Initializes the UdpSocket and sets the mode.
+    /**
+     * Creates a new Endpoint::Impl instance with the specified local IPv4 address and mode (Client or Server). Initializes the UdpSocket and sets the mode.
+     */
     Impl(Ipv4Address local, Mode mode) : socket(local), mode_(mode) {}
 
-    // Returns the local IPv4 address of the endpoint by calling the local_address() method of the UdpSocket.
+    /**
+     * Returns the local IPv4 address of the endpoint by calling the local_address() method of the UdpSocket.
+     */
     PeerHandle connect(Ipv4Address remote, Time now)
     {
         if (mode_ != Mode::Client)
@@ -243,17 +264,23 @@ public:
         if (remote.ip == 0 || remote.port == 0)
             throw std::invalid_argument("connection needs a unicast address and port");
 
-        // Retire peers based on the current time. This ensures that the endpoint does not exceed its capacity for active and retired peers. 
+        /**
+         * Retire peers based on the current time. This ensures that the endpoint does not exceed its capacity for active and retired peers.
+         */
         retire(now);
         const auto cid = allocate_cid();
-        // Create a new Peer instance and associate it with the generated connection ID (cid) and the remote address. 
-        // The Peer is initialized with the local connection ID, the current time, and default parameters.
-        // The new peer is added to the peers_ map, which tracks active peers by their connection IDs.
+        /**
+         * Create a new Peer instance and associate it with the generated connection ID (cid) and the remote address.
+         * The Peer is initialized with the local connection ID, the current time, and default parameters.
+         * The new peer is added to the peers_ map, which tracks active peers by their connection IDs.
+         */
         peers_.try_emplace(cid, remote, Peer{cid, now});
         return {remote, cid};
     }
 
-    // Returns a reference to the Peer instance associated with the given PeerHandle. It looks up the connection ID in the peers_ map and checks if the remote address matches. If the peer is not found or the address does not match, it throws a std::logic_error.
+    /**
+     * Returns a reference to the Peer instance associated with the given PeerHandle. It looks up the connection ID in the peers_ map and checks if the remote address matches. If the peer is not found or the address does not match, it throws a std::logic_error.
+     */
     Peer &peer(PeerHandle handle)
     {
         const auto entry = peers_.find(handle.local_cid);
@@ -296,22 +323,28 @@ public:
     UdpSocket socket;
 
 private:
+    /** Active local connection: its pinned remote address and per-peer protocol state. */
     struct Entry
     {
-        Ipv4Address address;
-        Peer peer;
+        Ipv4Address address; ///< Remote address pinned when the peer was created.
+        Peer peer; ///< Handshake, delivery, and recovery state for this connection.
     };
+    /** Retired CID/address tuple kept temporarily to reject delayed connection traffic. */
     struct Retired
     {
-        Ipv4Address address;
-        Number remote_cid;
-        Time until;
+        Ipv4Address address; ///< Address of the retired peer.
+        Number remote_cid; ///< Remote CID paired with the retired local CID.
+        Time until; ///< Expiration time for the CID quarantine.
     };
 
-    // Checks if the endpoint has room for additional peers by comparing the current number of active peers and retired peers against predefined limits.
+    /**
+     * Checks if the endpoint has room for additional peers by comparing the current number of active peers and retired peers against predefined limits.
+     */
     bool has_room() const { return peers_.size() < peer_limit && peers_.size() + retired_.size() < cid_limit; }
 
-    // Allocates a new connection ID (CID) for a peer. It generates a random CID and checks if it is already in use by existing peers or retired peers. If the generated CID is already in use, it continues generating new CIDs until an available one is found. Throws a std::runtime_error if the endpoint has reached its capacity for active and retired peers.
+    /**
+     * Allocates a new connection ID (CID) for a peer. It generates a random CID and checks if it is already in use by existing peers or retired peers. If the generated CID is already in use, it continues generating new CIDs until an available one is found. Throws a std::runtime_error if the endpoint has reached its capacity for active and retired peers.
+     */
     Number allocate_cid()
     {
         if (!has_room())
@@ -354,7 +387,9 @@ private:
             const auto cid = allocate_cid();
             try
             {
-                // A pending peer cannot advertise credit if its backing capacity cannot be reserved.
+                /**
+                 * A pending peer cannot advertise credit if its backing capacity cannot be reserved.
+                 */
                 peers_.try_emplace(cid, datagram.source, Peer{cid, packet, now});
             }
             catch (const std::bad_alloc &)
@@ -362,13 +397,17 @@ private:
             }
             return;
         }
-        // The destination CID selects state, and the pinned source tuple must also match.
+        /**
+         * The destination CID selects state, and the pinned source tuple must also match.
+         */
         const auto found = peers_.find(packet.destination);
         if (found != peers_.end() && found->second.address == datagram.source)
             receive_for(found->second.peer, std::move(packet), now);
     }
 
-    // Calls the receive method on a Peer instance. It catches std::bad_alloc exceptions and fails the peer with a ResourceLimit failure if memory allocation fails during packet processing.
+    /**
+     * Calls the receive method on a Peer instance. It catches std::bad_alloc exceptions and fails the peer with a ResourceLimit failure if memory allocation fails during packet processing.
+     */
     static void receive_for(Peer &peer, Packet packet, Time now)
     {
         try
@@ -381,7 +420,9 @@ private:
         }
     }
 
-    // Processes a batch of incoming datagrams from the socket. It attempts to receive up to io_batch datagrams, retiring peers and routing each received datagram to the appropriate peer based on its source address and connection ID. If no datagram is available or an error occurs, it stops processing further datagrams.
+    /**
+     * Processes a batch of incoming datagrams from the socket. It attempts to receive up to io_batch datagrams, retiring peers and routing each received datagram to the appropriate peer based on its source address and connection ID. If no datagram is available or an error occurs, it stops processing further datagrams.
+     */
     void receive_batch()
     {
         for (unsigned i = 0; i < io_batch; ++i)
@@ -395,7 +436,9 @@ private:
         }
     }
 
-    // Flushes outgoing packets for all peers, sending them through the socket. It iterates over the peers in a round-robin fashion, preparing and sending packets until either the io_batch limit is reached or no more packets are available to send. If the socket is blocked, it sets the blocked_ flag and returns without sending further packets.
+    /**
+     * Flushes outgoing packets for all peers, sending them through the socket. It iterates over the peers in a round-robin fashion, preparing and sending packets until either the io_batch limit is reached or no more packets are available to send. If the socket is blocked, it sets the blocked_ flag and returns without sending further packets.
+     */
     void flush()
     {
         for (unsigned i = 0; i < io_batch && !peers_.empty(); ++i)
@@ -411,7 +454,9 @@ private:
                     current = peers_.begin();
                 auto &[cid, entry] = *current;
 
-                // The next outbound packet for this peer
+                /**
+                 * The next outbound packet for this peer
+                 */
                 const auto out = entry.peer.prepare(Clock::now());
                 if (!out)
                     continue;
@@ -474,7 +519,9 @@ private:
         return std::nullopt;
     }
 
-    // Removes peers that can be retired based on the current time, moving them to the retired list with a quarantine period. Also cleans up any retired peers whose quarantine period has expired.
+    /**
+     * Removes peers that can be retired based on the current time, moving them to the retired list with a quarantine period. Also cleans up any retired peers whose quarantine period has expired.
+     */
     void retire(Time now)
     {
         std::erase_if(retired_, [now](const auto &entry)

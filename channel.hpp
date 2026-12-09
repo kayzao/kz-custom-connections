@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+/** Message-delivery mode encoded in the two channel bits of each DATA frame. */
 enum class Channel : std::uint8_t
 {
     ReliableOrdered = 0,       // Deliver reliable messages in sequence order.

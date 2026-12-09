@@ -228,17 +228,21 @@ namespace transport
     } // namespace
 
     // Returns if given channel enforces reliability or not
+    /** Returns whether a channel provides reliable message delivery. */
     bool reliable(Channel channel)
     {
         return channel == Channel::ReliableOrdered || channel == Channel::ReliableUnordered;
     }
 
     // Returns if given channel enforces reliability or sequencing using seqnum
+    /** Returns whether DATA on the channel carries a message sequence number. */
     bool numbered(Channel channel) { return channel != Channel::UnreliableUnordered; }
 
+    /** Returns the DATA frame overhead for a numbered or unnumbered channel. */
     std::size_t data_header_size(Channel channel) { return numbered(channel) ? numbered_data_header_size : frame_header_size; }
 
     // Keep enough room for handshake proof even before the connection is confirmed.
+    /** Returns the largest payload that fits one datagram with header, handshake proof reserve, and DATA overhead. */
     std::size_t message_limit(Channel channel) { return datagram_limit - short_header_size - proof_size - data_header_size(channel); }
 
     // Checks if given packet number falls in any range of given ACK
@@ -249,6 +253,7 @@ namespace transport
     }
 
     // Returns wire size of given frame in bytes, based on its channel if `Data` and payload.
+    /** Returns the encoded wire size of a frame, including its three-byte frame header. */
     std::size_t frame_size(const Frame &frame)
     {
         return std::visit([](const auto &value) -> std::size_t
@@ -262,6 +267,7 @@ namespace transport
     }
 
     // Returns total size of given packet, based on its contained frames and kind
+    /** Returns the encoded size of a packet header plus all of its encoded frames. */
     std::size_t packet_size(const Packet &packet)
     {
         std::size_t size = packet.kind == Kind::Connect ? connect_header_size : packet.kind == Kind::Accept ? accept_header_size
@@ -272,6 +278,7 @@ namespace transport
     }
 
     // Encodes given packet into byte vector `Bytes`
+    /** Encodes a packet into its big-endian wire representation, including its prefix and frames. */
     Bytes encode(const Packet &packet)
     {
         Bytes bytes;
@@ -293,6 +300,7 @@ namespace transport
     }
 
     // Decodes a packet from given byte span, returning an optional Packet object if successful and std::nullopt otherwise
+    /** Decodes and validates one protocol datagram; returns no packet for malformed or unsupported input. */
     std::optional<Packet> decode(std::span<const std::uint8_t> datagram)
     {
         if (datagram.size() > datagram_limit)
