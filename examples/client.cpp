@@ -1,47 +1,71 @@
+#include "connection.hpp"
+#include "demo_config.hpp"
+
 #include <chrono>
-#include <cstdint>
 #include <exception>
 #include <iostream>
-#include <string_view>
 
-#include "connection.hpp"
+using namespace std::chrono_literals;
+
+namespace
+{
+    constexpr auto echo_and_close_timeout = 45s; // Allow time for handshake, message recovery, and graceful close.
+    constexpr std::string_view default_message = "hi"; // Payload for an argument-free demo run.
+    constexpr std::string_view default_channel_name = "ro"; // Use reliable ordered delivery by default.
+}
 
 int main(int argc, char *argv[])
 {
-    if (argc > 3)
+    if (argc > 4)
     {
-        std::cerr << "Usage: sender [server-ip [message]]\n";
+        std::cerr << "Usage: custom_client [server-ip [message [ro|ru|uu|us]]]\n";
         return 1;
     }
-
     try
     {
-        const auto server = Ipv4Address::parse(argc > 1 ? argv[1] : "127.0.0.1", 9000);
-        Endpoint endpoint{Ipv4Address::parse("0.0.0.0", 0)};
-        const auto peer = endpoint.connect_to(server);
-        const std::string_view message = argc > 2 ? argv[2] : "hi";
-        endpoint.send_message(peer, {reinterpret_cast<const std::uint8_t *>(message.data()),
-                                     message.size()});
+        const std::string_view name = argc > 3 ? argv[3] : default_channel_name;
+        Channel channel = Channel::ReliableOrdered;
+        if (name == "ru") channel = Channel::ReliableUnordered;
+        else if (name == "uu") channel = Channel::UnreliableUnordered;
+        else if (name == "us") channel = Channel::UnreliableSequenced;
+        else if (name != default_channel_name) throw std::invalid_argument("unknown channel");
 
-        const auto reply = endpoint.service_for(std::chrono::seconds{1});
-        if (!reply)
+        Endpoint endpoint{Ipv4Address::parse(demo::any_local_ip, demo::ephemeral_port)};
+        const auto peer = endpoint.connect(Ipv4Address::parse(argc > 1 ? argv[1] : demo::loopback_ip, demo::server_port));
+        const std::string_view message = argc > 2 ? argv[2] : default_message;
+        bool received = false;
+        const auto deadline = std::chrono::steady_clock::now() + echo_and_close_timeout;
+        while (std::chrono::steady_clock::now() < deadline)
         {
-            std::cerr << "Timed out waiting for a reply\n";
-            return 1;
+            const auto event = endpoint.service_for(demo::service_interval);
+            if (!event) continue;
+            if (std::holds_alternative<PeerConnected>(*event))
+            {
+                // The client can queue data after ACCEPT. The transport attaches proof until confirmed.
+                if (!endpoint.send_message(peer, channel, {reinterpret_cast<const std::uint8_t *>(message.data()), message.size()}))
+                    throw std::runtime_error("send queue full");
+            }
+            else if (const auto *reply = std::get_if<MessageReceived>(&*event))
+            {
+                std::cout << "received: ";
+                std::cout.write(reinterpret_cast<const char *>(reply->payload.data()),
+                                static_cast<std::streamsize>(reply->payload.size()));
+                std::cout << '\n';
+                received = true;
+                endpoint.disconnect(peer);
+            }
+            else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
+            {
+                if (received && closed->reason == DisconnectReason::None) return 0;
+                std::cerr << disconnect_reason_name(closed->reason) << '\n';
+                return 1;
+            }
         }
-
-        const auto &payload = std::get<MessageReceived>(*reply).packet.payload;
-        std::cout << "received: ";
-        if (!payload.empty())
-        {
-            std::cout.write(reinterpret_cast<const char *>(payload.data()),
-                            static_cast<std::streamsize>(payload.size()));
-        }
-        std::cout << '\n';
+        std::cerr << "Timed out waiting for an echo and close\n";
     }
     catch (const std::exception &error)
     {
         std::cerr << error.what() << '\n';
-        return 1;
     }
+    return 1;
 }
