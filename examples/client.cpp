@@ -54,11 +54,10 @@ int main(int argc, char *argv[])
                 received = true;
                 endpoint.disconnect(peer);
             }
-            else
+            else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
             {
-                const auto &closed = std::get<PeerDisconnected>(*event);
-                if (received && closed.reason == DisconnectReason::None) return 0;
-                std::cerr << disconnect_reason_name(closed.reason) << '\n';
+                if (received && closed->reason == DisconnectReason::None) return 0;
+                std::cerr << disconnect_reason_name(closed->reason) << '\n';
                 return 1;
             }
         }

@@ -12,7 +12,6 @@ using namespace std::chrono_literals;
 namespace
 {
     constexpr auto demo_timeout = 15s; // Bound how long the example waits for the echo.
-    constexpr std::string_view done_message = "done"; // Application-level confirmation that all echoes arrived.
 
     struct ChannelMessage
     {
@@ -37,9 +36,7 @@ int main()
         const auto peer = endpoint.connect(Ipv4Address::parse(demo::loopback_ip, demo::server_port));
         const auto deadline = std::chrono::steady_clock::now() + demo_timeout;
         std::array<bool, demo_messages.size()> echoed{};
-        std::size_t echo_count = 0;
         bool messages_sent = false;
-        bool done_sent = false;
 
         while (std::chrono::steady_clock::now() < deadline)
         {
@@ -60,6 +57,8 @@ int main()
                             throw std::runtime_error("send queue is full");
                         std::cout << "Sent on " << item.label << ": " << item.text << '\n';
                     }
+                    // The server can still send echoes after receiving our FIN.
+                    endpoint.finish_sending(peer);
                     messages_sent = true;
                 }
             }
@@ -71,33 +70,30 @@ int main()
                 std::cout << '\n';
 
                 const auto channel_index = static_cast<std::size_t>(message->channel);
-                if (channel_index < echoed.size() && !echoed[channel_index])
-                {
+                if (channel_index < echoed.size())
                     echoed[channel_index] = true;
-                    ++echo_count;
-                    if (echo_count == demo_messages.size())
-                    {
-                        // Tell the server the application received every echo; let it initiate close.
-                        const auto *begin = reinterpret_cast<const std::uint8_t *>(done_message.data());
-                        if (!endpoint.send_message(peer, Channel::ReliableOrdered, {begin, done_message.size()}))
-                            throw std::runtime_error("shutdown confirmation queue is full");
-                        done_sent = true;
-                        std::cout << "Sent shutdown confirmation\n";
-                    }
-                }
             }
-            else
+            else if (std::holds_alternative<PeerInputClosed>(*event))
             {
-                const auto &closed = std::get<PeerDisconnected>(*event);
-                if (closed.reason == DisconnectReason::None && done_sent && echo_count == demo_messages.size())
+                std::cout << "Server finished sending\n";
+            }
+            else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
+            {
+                if (closed->reason != DisconnectReason::None)
+                {
+                    std::cerr << disconnect_reason_name(closed->reason) << '\n';
+                    return 1;
+                }
+                // Unreliable echoes are best effort. Only the reliable echoes are required.
+                if (echoed[static_cast<std::size_t>(Channel::ReliableOrdered)] &&
+                    echoed[static_cast<std::size_t>(Channel::ReliableUnordered)])
                     return 0;
-                std::cerr << "Disconnected: " << disconnect_reason_name(closed.reason) << '\n';
+                std::cerr << "Closed before both reliable echoes arrived\n";
                 return 1;
             }
         }
 
-        std::cerr << (done_sent ? "Timed out waiting for graceful shutdown\n"
-                                : "Timed out waiting for all channel echoes\n");
+        std::cerr << "Timed out waiting for the echo exchange to close\n";
         return 1;
     }
     catch (const std::exception &error)

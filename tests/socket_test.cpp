@@ -23,9 +23,11 @@ void socket_roundtrip()
     const auto first = client.connect(server.local_address());
     const auto second = other.connect(server.local_address());
     const std::array roles{std::pair{&client, first}, std::pair{&other, second}};
-    constexpr std::array payloads{std::array<std::uint8_t, 3>{'r', 0, 'o'}, std::array<std::uint8_t, 3>{'u', 0, 'u'}};
+    const std::array payloads{std::vector<std::uint8_t>(4097, 'r'), std::vector<std::uint8_t>{'u', 0, 'u'}};
     constexpr std::array channels{Channel::ReliableOrdered, Channel::UnreliableUnordered};
     std::array<bool, 2> closed{};
+    std::array<bool, 2> echoed{};
+    bool first_input_closed = false;
     std::size_t server_connections = 0;
     const auto deadline = Clock::now() + 3s;
     while (Clock::now() < deadline && !(closed[0] && closed[1]))
@@ -35,6 +37,8 @@ void socket_roundtrip()
             if (std::holds_alternative<PeerConnected>(*event)) ++server_connections;
             else if (const auto *message = std::get_if<MessageReceived>(&*event))
                 require(server.send_message(message->peer, message->channel, message->payload), "echo backpressure");
+            else if (const auto *eof = std::get_if<PeerInputClosed>(&*event))
+                server.finish_sending(eof->peer);
         }
         for (std::size_t i = 0; i < roles.size(); ++i)
         {
@@ -45,12 +49,21 @@ void socket_roundtrip()
             {
                 require(connected->peer == handle, "wrong client peer handle");
                 require(socket->send_message(handle, channels[i], payloads[i]), "client backpressure");
+                if (i == 0)
+                    socket->finish_sending(handle);
             }
             else if (const auto *message = std::get_if<MessageReceived>(&*event))
             {
-                require(message->channel == channels[i] && message->payload ==
-                    std::vector<std::uint8_t>(payloads[i].begin(), payloads[i].end()), "misrouted echo");
-                socket->disconnect(handle);
+                require(!echoed[i] && message->channel == channels[i] && message->payload == payloads[i],
+                        "misrouted, duplicate, or corrupt echo");
+                echoed[i] = true;
+                if (i != 0)
+                    socket->disconnect(handle);
+            }
+            else if (std::holds_alternative<PeerInputClosed>(*event))
+            {
+                require(i == 0 && echoed[i] && !first_input_closed, "unexpected EOF event");
+                first_input_closed = true;
             }
             else
             {
@@ -59,7 +72,7 @@ void socket_roundtrip()
             }
         }
     }
-    require(closed[0] && closed[1] && server_connections == 2, "clients did not complete independent socket sessions");
+    require(closed[0] && closed[1] && first_input_closed && echoed[0] && echoed[1] && server_connections == 2, "clients did not complete independent socket sessions");
 }
 } // namespace
 
