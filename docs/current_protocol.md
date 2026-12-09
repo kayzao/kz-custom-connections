@@ -1,6 +1,6 @@
 # Current UDP transport reference
 
-This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **2**, referred to as v0.2 in the project. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
+This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **3**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
 
 - [Wire format](#wire-format)
 - [Endpoint and handshake](#endpoint-and-handshake)
@@ -19,21 +19,21 @@ This repository implements a C++20, message-oriented transport over IPv4 UDP. Th
                                      [ transport header ][ frames if allowed ]
 ```
 
-The OS supplies the IPv4 and UDP headers. All multibyte fields in the UDP payload are unsigned and big-endian. Numbers in the diagrams are byte widths unless labeled as offsets. Fixed-width fields simplify bounds checks and decoding. The 1,200-byte UDP payload budget bounds parsing and reduces reliance on IP fragmentation. The library uses a fixed send limit and has no message fragmentation or path MTU discovery.
+The OS supplies the IPv4 and UDP headers. All multibyte fields in the UDP payload are unsigned and big-endian. Numbers in the diagrams are byte widths unless labeled as offsets. Fixed-width fields simplify bounds checks and decoding. The 1,200-byte UDP payload budget bounds parsing and reduces reliance on IP fragmentation. The library fragments large reliable messages across separate datagrams. It uses a fixed send limit and has no path MTU discovery.
 
 ### Packet prefix and kinds
 
 ```text
 bit        7 6 | 5 4  | 3 2 1 0
 meaning    PN  | kind | reserved
-v2 value   1 0 | k k  | 0 0 0 0
+v3 value   1 0 | k k  | 0 0 0 0
 ```
 
 | Kind bits | Prefix | Code | Header | Legal contents |
 |---|---|---|---|---|
 | `00` | `80` | `Kind::Connect` | Long | Parameters and a zero token length. No frames or trailing bytes. |
 | `01` | `90` | `Kind::Accept` | Long | Parameters and exactly one ACK frame. The local sender emits a single ACK range, while the decoder allows a valid multirange ACK. |
-| `10` | `A0` | `Kind::Short` | Short | One or more frames. At peer admission, a packet containing CLOSE may contain exactly one CLOSE and any number of ACK frames. |
+| `10` | `A0` | `Kind::Short` | Short | One or more frames. FIN and CLOSE each travel alone or with ACKs. |
 | `11` | `B0` | `Kind::Retry` | Reserved | Rejected by the decoder. |
 
 Each sender starts its own 32-bit packet number (PN) space at zero for a connection. Every successfully submitted datagram uses a new PN, including ACK-only packets and retries. A PN identifies a transmission. A channel sequence number (SEQ) identifies a message, so a reliable retry keeps its channel and SEQ while changing PN. The peer closes or reports exhaustion before wrapping its counters.
@@ -43,11 +43,11 @@ Each sender starts its own 32-bit packet number (PN) space at zero for a connect
 ```text
 CONNECT · 30 bytes
 offset  0    1    2              6           10     14               28
-        [80][02][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
+        [80][03][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
 
 CONNECT_ACCEPT · 42 bytes with the emitted one-range ACK
 offset  0    1    2           6           10     14               28
-        [90][02][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
+        [90][03][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
 
 SHORT · 9-byte header plus frames
 offset  0    1           5      9
@@ -82,7 +82,9 @@ Body length excludes the three-byte frame header. Lengths let the decoder check 
 | `010` | MAX_CREDIT (`Credit`) | `10` | 16 |
 | `011` | PING (`Ping`) | `18` | 0 |
 | `100` | CLOSE (`Close`) | `20` | 2 |
-| `101`–`111` | Reserved | — | Rejected |
+| `101` | FIN (`Fin`) | `28` | 8 |
+| `110` | FRAGMENT (`Fragment`) | `30` or `70` for reliable channels 0 and 1 | 10 plus chunk bytes |
+| `111` | Reserved | — | Rejected |
 
 ```text
 DATA, channels 0, 1, 3
@@ -103,11 +105,17 @@ PING
 
 CLOSE
 [ 20 ][ 00 02 ][ reason:2 ]   zero = graceful close
+
+FIN
+[ 28 ][ 00 08 ][ reliable ordered final SEQ:4 ][ reliable unordered final SEQ:4 ]
+
+FRAGMENT
+[ 30 or 70 ][ body length:2 ][ message SEQ:4 ][ total bytes:4 ][ chunk index:2 ][ chunk payload ]
 ```
 
 An ACK contains 1–32 inclusive ranges. Each starts at or below its end. Ranges are encoded from highest to lowest and must be disjoint and nonadjacent. Adjacent ranges can be represented by one range. ACK delay describes how long the largest PN in that frame waited since arrival. The 16-bit field saturates at 65,535 µs, which the sender treats as unsuitable for an RTT sample.
 
-The DATA limit reserves space for a 14-byte handshake ACK in a 1,200-byte SHORT. With the nine-byte short header, that leaves **1,170 bytes** of user payload on numbered channels and **1,174 bytes** on channel 2. The same ceiling applies after establishment so an accepted message has one consistent size limit throughout the session.
+The DATA limit reserves space for a 14-byte handshake ACK in a 1,200-byte SHORT. With the nine-byte short header, that leaves **1,170 bytes** of user payload on numbered channels and **1,174 bytes** on channel 2. The same ceiling applies after establishment to each DATA frame. Larger reliable messages use FRAGMENT.
 
 Here is a complete 18-byte SHORT carrying reliable ordered SEQ 0 with the two ASCII bytes `hi`. The server CID is 200 (`C8`) and the sending PN is 2.
 
@@ -185,7 +193,7 @@ send_message(peer, channel, payload)
 
 `send_message()` copies the payload into the channel's FIFO. The peer may hold up to 512 KiB of payload and 8,192 messages across unsent work and retained reliable sends. A full local queue yields `false`. This is local admission, separate from permission to put a message on the wire. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
 
-The scheduler rotates among peers and among channel starting positions. It considers at most one DATA frame per channel when building a normal packet, preferring an eligible retransmission on that channel over its FIFO head. Whole messages are packed only when they fit. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
+The scheduler rotates among peers and among channel starting positions. It considers at most one DATA frame per channel when building a normal packet, preferring an eligible retransmission on that channel over its FIFO head. Whole messages or individual fragments are packed only when they fit. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
 
 `prepare()` is a snapshot of what could be sent now. A successful `sendto()` commits the PN, SEQ and new reliable credit. Reliable payload moves to `ReliableSend` and stays there until acknowledged or the peer fails. Unreliable payload leaves the send queue on submission. This separation avoids consuming IDs or credit when the shared nonblocking socket cannot send.
 
@@ -284,11 +292,65 @@ Taking a reliable `MessageReceived` out of the library returns inbox capacity. A
 
 With 64 peers and default settings, the reliable payload reservations alone can reach 16 MiB, plus message metadata, other queues and transport state. Reservations are per peer, so another peer's messages cannot consume this peer's promised inbox capacity. There is no adaptive endpoint-wide credit pool. A receiver that observes a reliable DATA credit overrun fails the peer with `FlowControl`. Unreliable DATA is governed by the congestion budget and its separate, droppable inbox.
 
+### Reliable fragmentation
+
+The application sends one message and receives one event for it. Both reliable
+channels support messages up to 256 KiB, with a lower cap if the peer advertises a
+smaller initial reliable byte credit. The sender uses DATA for messages that
+already fit. A larger message uses one channel SEQ and zero-based chunk indices,
+with 1,024 bytes per chunk except for the final remainder. This fixed layout
+bounds reassembly metadata and removes ambiguity about which byte range a
+chunk represents. Unreliable messages continue to use single-datagram DATA.
+
+```text
+Message (2,500 B, SEQ 7): [ chunk 0:1,024 ][ chunk 1:1,024 ][ chunk 2:452 ]
+Datagram PN 42: [ SHORT ][ FRAGMENT (SEQ 7, total 2,500, index 0, 1,024 B) ]
+Datagram PN 43: [ SHORT ][ FRAGMENT (SEQ 7, total 2,500, index 1, 1,024 B) ]
+Datagram PN 44: [ SHORT ][ FRAGMENT (SEQ 7, total 2,500, index 2,   452 B) ]
+```
+
+The first successful send charges full message byte and slot credit.
+The first fragment to arrive reserves the full inbox slot and byte range,
+regardless of its index. The inbox holds partial bytes and tracks received
+indices. Repeated chunks leave the original bytes in place. The packet ledger
+records the exact chunks that were sent, so loss retries missing chunks and a
+late ACK cancels any scheduled retry for that chunk. The sender keeps the
+original message until every chunk is ACKed. On completion, ordered messages
+still wait for earlier SEQs. Unordered messages become ready immediately.
+Taking the completed message returns the full credit. In a disconnect,
+abandoned partial assemblies release their reservations and set
+`incomplete_receive`.
+
 ## Shutdown and failure
 
 `disconnect(peer)` stops new local application sends and discards unsent unreliable work. The peer flushes its **own** reliable queues and awaits their packet ACKs, then originates a zero-reason CLOSE. The receiver ACKs the CLOSE PN. The sender retries CLOSE with fresh PNs until an ACK covers one of them or a deadline expires. A draining peer retains enough state to re-ACK a repeated CLOSE. An incoming graceful CLOSE normally ends the whole connection. If the receiver still has reliable sends pending or is flushing, it can report `PeerClosedDuringFlush`. There is handling for simultaneous CLOSEs when both sides have already reached the close phase.
 
-The simple demo uses a reliable ordered application message containing `done`. After receiving four echoes the client sends it, and the server calls `disconnect()`. This gives the server the opportunity to flush its outbound side. The demo still depends on best-effort echoes from the unreliable channels and can time out if they are lost. The wire format has no directional FIN or half-close event.
+Use `finish_sending(peer)` for directional shutdown. It rejects new local
+application sends, lets already queued unreliable messages be submitted, and
+waits for every outstanding reliable message to be ACKed, including every
+fragment. FIN declares the next unused reliable SEQ for each reliable channel.
+The receiver verifies both ends against its receive state, ACKs FIN and emits
+`PeerInputClosed` after ready deliveries. Late unreliable DATA may be dropped.
+The opposite direction remains open for application sends. The peer completes
+gracefully once its own FIN is ACKed and its ACK of the remote FIN has been
+submitted. FIN retries use fresh PNs, and retained drain state can ACK a repeat
+without emitting a second input-closed event.
+
+```text
+Client                                      Server
+  |---------- requests ---------------------->|
+  |<--------- ACKs ---------------------------|
+  |---------- FIN --------------------------->| PeerInputClosed
+  |<--------- ACK + echoes (separate packets)-|
+  |---------- ACKs -------------------------->|
+  |<--------- FIN ----------------------------|
+  |---------- ACK --------------------------->|
+```
+
+The simple demo uses this exchange. The server calls `finish_sending()` after
+its input closes. Reliable echoes are required, while unreliable echoes are
+best effort. Keep driving the endpoint during drain if it must answer retries
+after the local disconnect event.
 
 | Limit or failure | Effect |
 |---|---|
@@ -328,4 +390,4 @@ The [simple client](../examples/simple_client.cpp) and [simple server](../exampl
 | GameNetworkingSockets | Open or accept a connection, send reliable or unreliable messages, and poll for messages or state changes. | Both expose message choices. Valve's library also provides fragmentation and reassembly, prioritized/weighted lanes and packet encryption. Its local receive buffer limits have different semantics from the explicit cumulative grants here. [Valve overview](https://github.com/ValveSoftware/GameNetworkingSockets) |
 | KCP | Supply packet input, drive update timers and provide an output callback for a conversation. | KCP is a reliability engine that the caller integrates with its own datagram transport. Its windows count segments. This project owns the UDP socket, peer handshake and event loop integration, and exposes both reliable and unreliable channels on one connection. [KCP integration and configuration](https://github.com/skywind3000/kcp/blob/master/README.en.md) |
 
-These projects use distinct wire formats. A peer for this repository must implement the current v2 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.
+These projects use distinct wire formats. A peer for this repository must implement the current v3 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.
