@@ -98,8 +98,11 @@ namespace transport
         void push_ready(Ready ready);
 
         Bytes storage_;
+        // A linked list of live reliable slots, each with its offset and size in the storage_ pool.
         std::vector<Slot> slots_;
+        // A stack of free slot IDs that can be reused for new reliable messages. The caller must ensure a slot is available before popping.
         std::vector<SlotId> free_slots_;
+        // A ring buffer of ready messages, each either a reliable slot ID or an owned unreliable delivery.
         std::vector<Ready> ready_;
         SlotId first_ = none;
         SlotId last_ = none;

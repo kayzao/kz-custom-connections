@@ -97,32 +97,43 @@ namespace transport
 
     /**
      * Validates a packet's frames and reserves capacity for all reliable DATA
-     * before any frame is delivered. Returns the staged admission on success;
-     * returns no value if the packet is invalid or reliable credit is exceeded.
+     * before any frame is delivered. Returns the staged admission on success.
+     * Returns no value if the packet is invalid or reliable credit is exceeded.
+     * 
+     * Validates seqnum for each frame is within its channel's allowed window, and doesn't violate a FIN,
+     * that the message hasn't already been received or being assembled, and that the total reliable credit is not exceeded.
      */
     std::optional<Peer::Admission> Peer::admit(const Packet &packet, Time now)
     {
+        // Represents # bytes and {messages_id, size} for packet's reliable frames for credit check and reservation
         Admission admission{received_total_, {}};
+
         for (const auto &frame : packet.frames)
         {
             const auto *fragment = std::get_if<Fragment>(&frame);
             const auto *data = std::get_if<Data>(&frame);
+            // skips frames that are not reliable, admit() only reserves capacity for reliable data
             if (!fragment && (!data || !reliable(data->channel)))
                 continue;
             const MessageId id = fragment ? MessageId{fragment->channel, fragment->sequence}
                                           : MessageId{data->channel, data->sequence};
             const auto ch = index(id.channel);
+
+            // If FIN was received, seqnum must be below end of channel
+            // seqnum in general must be in receiver's allowed window for next seqnum
             if ((remote_fin_ && id.sequence >= remote_fin_->end[ch]) ||
                 std::uint64_t{id.sequence} >= next_expected_[ch] + reliable_sequence_window)
             {
                 fail(Failure::Protocol, now);
                 return std::nullopt;
             }
+            // Message ID was already received (duplicate detected)
             if (received_message(id))
                 continue;
 
             // Reserve the total and one slot once, even when a later chunk arrives first.
             const auto size = fragment ? fragment->total : data->payload.size();
+            // If message assembly is in progress, ensure fragment total size remains the same. Don't reserve again.
             if (const auto existing = assemblies_.find(id); existing != assemblies_.end())
             {
                 if (!fragment || existing->second.total != size)
@@ -132,7 +143,10 @@ namespace transport
                 }
                 continue;
             }
+            // Track message ID and size
             const auto [entry, fresh] = admission.unique.try_emplace(id, size);
+
+            // If message ID is duplicated from earlier in packet, ensure size is the same. Don't reserve again.
             if (!fresh)
             {
                 if (entry->second != size)
@@ -142,12 +156,14 @@ namespace transport
                 }
                 continue;
             }
+            // If message credit or byte credit is exceeded, fail the connection and return no value.
             if (admission.total.messages >= advertised_credit_.messages ||
                 size > advertised_credit_.bytes - admission.total.bytes)
             {
                 fail(Failure::FlowControl, now);
                 return std::nullopt;
             }
+            // Denote updated credit for messsages and bytes
             ++admission.total.messages;
             admission.total.bytes += size;
         }
@@ -226,6 +242,8 @@ namespace transport
         const Close *closing = nullptr;
         const Fin *fin = nullptr;
         bool ping = false;
+
+        // Process control frames (ACKs, FIN, CLOSE, PING) and validate that the packet only contains ACKs with a single control frame if it's a shutdown packet.
         for (const auto &frame : packet.frames)
         {
             if (const auto *ack = std::get_if<Ack>(&frame))
@@ -247,42 +265,52 @@ namespace transport
             return;
         if (phase_ == Phase::Accepting && !handshake_ack(acks))
             return;
+
+        // After shutdown, handle duplicate FIN/CLOSE packets and ACKs for our own outstanding close, then skip normal packet processing.
         if (remote_closed_ || finished_)
         {
+            // If packet has same FIN from earlier and still in drain period, prepare for sending an ACK for it. Otherwise ignore FIN.
             if (fin && remote_fin_ == *fin && drain_deadline_ && now < *drain_deadline_)
                 fin_ack_ = Proof{packet.number, now};
+            // If packet has CLOSE, pass to receive_close() to handle ACK and idle refresh. Otherwise ignore CLOSE.
             if (closing)
                 receive_close(*closing, packet.number, now);
+            // If peer's CLOSE is outstanding, process ACKs.
             if (close_deadline_)
                 acknowledge(acks, now);
             return;
         }
+
+        // If FIN is present, ensure it matches the expected end of the channel and that no stale sequences are buffered.
         if (fin && remote_fin_ == *fin)
         {
             // A repeated FIN gets an ACK even when its PN has aged out of history.
             fin_ack_ = Proof{packet.number, now};
             refresh_idle(now);
+            // Handles received ACKs with the FIN then returns without processing packet number of the potential retransmission.
             acknowledge(acks, now);
             complete_fin(now);
             return;
         }
+        // Packet number is too old or already received, but still process ACKs and refresh idle timer.
         if (received_.too_old(packet.number))
             return;
         if (received_.contains(packet.number))
         {
+            // send another ACK for the packet if it was ACK-eliciting, even if it's a duplicate
             if (eliciting(packet))
                 received_.report(packet.number, now);
             return;
         }
 
-        /**
-         * Check all frames and reliable credit before acknowledging or committing any of them.
-         */
+        // If FIN is present, ensure it matches the expected end of the channel and that no stale sequences are buffered.
         if (fin && !matches_fin(*fin))
         {
             fail(Failure::Protocol, now);
             return;
         }
+
+        // Checks if frames are valid and credit limit is not reached
         auto admission = admit(packet, now);
         if (!admission)
             return;
@@ -366,6 +394,7 @@ namespace transport
                (id.channel == Channel::ReliableOrdered ? ordered_[slot].has_value() : unordered_.test(slot));
     }
 
+    // Complete a received fragment by writing its payload to the inbox and updating the assembly state. If all fragments for a message have been received, mark the message as complete and ready for delivery.
     void Peer::deliver_fragment(const Fragment &fragment, Number pn, Admission &admission)
     {
         const MessageId id{fragment.channel, fragment.sequence};
