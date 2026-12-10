@@ -1,47 +1,121 @@
 # Custom protocol over UDP
 
-The current wire format uses version `3`. It supports multiple IPv4
-peers, four delivery modes, packet ACK ranges, reliable retries, receiver credit,
-paced congestion control, reliable fragmentation, and directional graceful close. See the [wire format and code
-map](docs/current_protocol.md).
+This repository contains a C++20 transport library over IPv4 UDP. The current
+wire format is version `4`. It supports multiple peers, four delivery modes,
+packet ACK ranges, reliable retries, receiver credit, paced congestion control,
+reliable message fragmentation with byte-offset slices, and directional
+graceful close. See [the current protocol guide](docs/current_protocol.md) for
+the wire format and code map.
+
+## Build and run
+
+Build with CMake from the repository root:
 
 ```sh
-cmake -S . -B build
-cmake --build build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-Run `./build/custom_server` in one terminal and `./build/custom_client` in
-another. The client defaults to reliable ordered. Pass `ro`, `ru`, `uu`, or
-`us` after the message to select a channel.
-
-For a fixed, argument-free example, run `./build/simple_server` and
-`./build/simple_client` in separate terminals. The client sends one message on
-each channel, then calls `finish_sending()`. The server echoes the messages and
-finishes its own sending direction after receiving `PeerInputClosed`. The
-unreliable echoes are best effort.
+Start the server and client in separate terminals:
 
 ```sh
-./build/custom_client 127.0.0.1 hello ru
+./build/custom_server
+./build/custom_client 127.0.0.1 hello ro
 ```
 
-For a controlled LAN test, run `./build/custom_server 0.0.0.0` on the server
-and substitute its IPv4 address in the client command. The server uses UDP
-port `9000`. Both endpoints need the current wire format. This lab version
-uses plaintext and an unauthenticated handshake.
+The client accepts `ro`, `ru`, `uu`, or `us` after the message to select a
+delivery channel. For an argument-free example, run `./build/simple_server`
+and `./build/simple_client` in separate terminals. The client sends a message
+on each channel and gracefully finishes its sending direction. The server
+echoes received messages and finishes its sending direction after receiving
+`PeerInputClosed`. Unreliable echoes are best effort.
+
+For a controlled LAN test, run `./build/custom_server 0.0.0.0` on the server.
+The server listens on UDP port `9000`. Use its IPv4 address as the client's
+host. Both endpoints must use the same wire version. The protocol currently
+uses plaintext and an unauthenticated handshake, so use it only on trusted
+test networks.
 
 The application starts a connection with `Endpoint::connect()`, waits for
-`PeerConnected` via `service_for()`, and queues a message with `send_message()`.
-Keep calling `service_for()` to drive I/O and timers. Taking a reliable
-`MessageReceived` event returns its payload byte and slot credit to the peer.
-
-Reliable messages may be up to 256 KiB, subject to the remote peer's initial
-byte credit. Unreliable messages still need to fit one datagram. The maximum
-UDP payload remains 1,200 bytes.
+`PeerConnected` through `service_for()`, and queues messages with
+`send_message()`. Continue calling `service_for()` to drive I/O and timers.
+Taking a reliable `MessageReceived` event returns its byte and message credit
+to the peer. Reliable messages may be up to 256 KiB, subject to peer credit.
+Unreliable messages must fit in one datagram. UDP payloads are capped at 1,200
+bytes.
 
 ## Benchmarks
 
-Build and run the optional `transport_bench` harness using the
-[benchmark runbook](docs/benchmark_plan.md). It covers loopback, controlled
-links, and remote hosts with custom, ENet, GameNetworkingSockets, and QUIC
-adapters.
+The optional benchmark compares the custom transport with ENet,
+GameNetworkingSockets, and QUIC on shared application workloads. It supports
+`baseline`, `bulk`, `mixed`, and two-flow `competing` workloads. The benchmark
+runner and report scripts are Python 3 programs. The C++ benchmark binary runs
+the timed workload.
+
+Build the custom-only benchmark in Release mode:
+
+```sh
+cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=ON
+cmake --build build/bench --target transport_bench -j
+```
+
+Run all default workloads with three repeats and summarize the JSONL results:
+
+```sh
+python3 bench/run.py --binary build/bench/bench/transport_bench \
+  --output output/bench/custom-loopback.jsonl --repeats 3
+python3 bench/report.py output/bench/custom-loopback.jsonl \
+  --csv output/bench/custom-summary.csv
+```
+
+Enable comparison backends at configure time. Their source dependencies are
+fetched by CMake. GameNetworkingSockets needs OpenSSL and Protobuf. QUIC uses
+Picoquic and needs a PEM certificate and key for the server plus a trust file
+for the client. See [the benchmark runbook](docs/benchmark_plan.md) for full
+setup, remote-host instructions, and certificate creation.
+
+```sh
+cmake -S . -B build/bench-all -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_BENCHMARKS=ON -DBENCH_ENET=ON -DBENCH_GNS=ON -DBENCH_QUIC=ON
+cmake --build build/bench-all --target transport_bench -j
+```
+
+For QUIC, pass `--quic-cert`, `--quic-key`, and `--quic-trust` to `bench/run.py`.
+Add one `--backend` per comparison, for example `--backend custom --backend enet
+--backend gns --backend quic`. The runner rotates their order between repeats.
+
+Useful runner options include:
+
+- `--workload baseline|bulk|mixed|competing`, repeatable to select workloads.
+- `--bulk-bytes N`, repeatable to sweep application message sizes.
+- `--flight-bytes N`, repeatable to sweep the application bulk backlog cap.
+- `--update-hz N`, repeatable to sweep the unreliable update offer rate.
+- `--duration-ms N` and `--warmup-ms N` to set measurement and warmup time.
+- `--repeats N` to set trial count. The default is three.
+- `--diagnostics` to collect extra custom-sender queue and packet counters.
+- `--path LABEL`, `--remote BACKEND=IP:PORT`, and `--server-description TEXT`
+  when using remote servers.
+
+For example, compare two fragment-boundary message sizes and sweep competing
+load by backlog cap and update rate:
+
+```sh
+python3 bench/run.py --binary build/bench-all/bench/transport_bench \
+  --workload bulk --bulk-bytes 1170 --bulk-bytes 1171 --repeats 3 \
+  --diagnostics --output output/bench/fragment-boundary.jsonl
+python3 bench/run.py --binary build/bench-all/bench/transport_bench \
+  --workload competing --bulk-bytes 1024 \
+  --flight-bytes 65536 --flight-bytes 262144 \
+  --update-hz 60 --update-hz 120 --repeats 3 --diagnostics \
+  --output output/bench/competing-load.jsonl
+python3 bench/report.py output/bench/competing-load.jsonl \
+  --csv output/bench/competing-load.csv
+```
+
+The runner appends JSON Lines records and records failed trials before returning
+a nonzero status. The report prints trial medians and ranges. A graph can be
+created with `--plot output/bench/goodput.svg --metric goodput_mbps` after
+installing Matplotlib in the Python environment. See
+[the benchmark runbook](docs/benchmark_plan.md) for measurement details,
+network setup, and interpretation guidance.
