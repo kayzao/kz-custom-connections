@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <source_location>
 #include <string_view>
 
 using namespace transport;
@@ -24,11 +25,12 @@ template<class T> const T *frame(const Packet &packet)
     return nullptr;
 }
 
-Outbound emit(Peer &peer, Time now)
+Outbound emit(Peer &peer, Time now, std::source_location at = std::source_location::current())
 {
     peer.tick(now);
     auto candidate = peer.prepare(now);
-    check(candidate.has_value(), "expected a send candidate");
+    if (!candidate)
+        throw std::runtime_error("expected a send candidate at test line " + std::to_string(at.line()));
     peer.submitted(*candidate, now);
     return std::move(*candidate);
 }
@@ -71,7 +73,7 @@ void wire_format()
 {
     const Packet connect{Kind::Connect, 0, 0, 100};
     auto encoded = encode(connect);
-    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 3, "CONNECT wire layout");
+    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 4, "CONNECT wire layout");
     check(decode(encoded).has_value(), "CONNECT round trip");
     encoded[0] |= 1;
     check(!decode(encoded), "reserved prefix bit accepted");
@@ -329,11 +331,89 @@ void close_retries_and_receive_retention()
           "CLOSE handshake did not finish cleanly");
 }
 
+void packed_fragments_and_probes()
+{
+    Pair pair;
+    pair.establish();
+    const Bytes first(1171, 1), second(1171, 2);
+    check(pair.client.queue(Channel::ReliableOrdered, first, pair.now), "queue first packed message");
+    check(pair.client.queue(Channel::ReliableOrdered, second, pair.now), "queue second packed message");
+    const auto start = emit(pair.client, pair.now);
+    pair.now += 50ms;
+    const auto packed = emit(pair.client, pair.now);
+    const auto fragment_count = std::ranges::count_if(packed.packet.frames,
+        [](const Frame &item) { return std::holds_alternative<Fragment>(item); });
+    check(fragment_count == 2, "packet did not pack a fragment tail and a new message slice");
+    deliver(pair.server, packed, pair.now);
+    check(!pair.server.take_delivery(pair.now), "incomplete ordered message was delivered");
+    deliver(pair.server, start, pair.now);
+    const auto first_message = pair.server.take_delivery(pair.now);
+    check(first_message && first_message->payload == first, "out-of-order slice reassembly failed");
+    pair.now += 50ms;
+    deliver(pair.server, emit(pair.client, pair.now), pair.now);
+    const auto second_message = pair.server.take_delivery(pair.now);
+    check(second_message && second_message->payload == second, "packed message reassembly failed");
+
+    Pair stalled;
+    stalled.establish();
+    check(stalled.client.queue(Channel::ReliableOrdered, Bytes{1}, stalled.now), "queue reliable probe source");
+    emit(stalled.client, stalled.now); // Drop it so PTO can repeat it.
+    check(stalled.client.queue(Channel::UnreliableUnordered, Bytes{2}, stalled.now), "queue update");
+    check(stalled.client.queue(Channel::UnreliableUnordered, Bytes{3}, stalled.now), "queue second update");
+    stalled.now += 1100ms;
+    const auto pto = emit(stalled.client, stalled.now);
+    const auto data_count = std::ranges::count_if(pto.packet.frames,
+        [](const Frame &item) { return std::holds_alternative<Data>(item); });
+    check(pto.probe && frame<Ping>(pto.packet) && data_count == 3,
+          "PTO did not use the shared packer for queued and outstanding data");
+}
+
+void ack_intervals_and_persistent_loss()
+{
+    ReceiveHistory history;
+    const auto now = Time{} + 1s;
+    for (const Number pn : {1, 3, 2})
+        history.record(pn, now, true, false);
+    const auto merged = history.make_ack(now, 1, {});
+    check(merged && merged->ranges.size() == 1 && merged->covers(1) && merged->covers(3),
+          "out-of-order packet did not merge two ACK intervals");
+    check(!history.make_ack(now, 1, {*merged}), "repeated a staged ACK");
+    history.record(4098, now, true, false);
+    const auto trimmed = history.make_ack(now, 1, {});
+    check(trimmed && trimmed->covers(3) && !trimmed->covers(2), "ACK interval did not trim expired history");
+    history.sent(*trimmed);
+    check(history.make_ack(now, 1, {})->covers(4098), "ACK history lost a later pending interval");
+
+    const auto window_after_loss = [&](bool known_ack_only, bool acknowledged_gap)
+    {
+        Recovery recovery;
+        const auto send = [&](Number pn, Time when)
+        {
+            recovery.on_sent({pn, when, datagram_limit, {}, {}}, false);
+        };
+        send(1, now);
+        recovery.on_ack(std::array{Ack{0, {{1, 1}}}}, now + 1ms);
+        send(2, now + 2ms);
+        if (known_ack_only)
+            recovery.on_ack_only_sent(3);
+        send(4, now + 102ms);
+        send(5, now + 103ms);
+        if (acknowledged_gap)
+            recovery.on_ack(std::array{Ack{0, {{3, 3}}}}, now + 104ms);
+        recovery.on_ack(std::array{Ack{0, {{5, 5}}}}, now + 104ms);
+        check(recovery.detect_loss(now + 110ms).size() == 2, "loss probe did not detect both packets");
+        return recovery.cwnd();
+    };
+    check(window_after_loss(true, false) == 2 * datagram_limit, "ACK-only gap masked persistent loss");
+    check(window_after_loss(true, true) > 2 * datagram_limit, "acknowledged gap did not break the loss span");
+    check(window_after_loss(false, false) > 2 * datagram_limit, "unknown gap did not break the loss span");
+}
+
 void fragmented_half_close()
 {
     Pair pair;
     pair.establish();
-    Bytes request(fragment_bytes * 3 + 19);
+    Bytes request(3 * 1024 + 19);
     for (std::size_t i = 0; i < request.size(); ++i)
         request[i] = static_cast<std::uint8_t>(i / 11);
 
@@ -361,7 +441,7 @@ void fragmented_half_close()
             pair.client.submitted(*out, pair.now);
             check(packet_size(out->packet) <= datagram_limit, "fragment exceeded datagram budget");
             bool drop = false;
-            if (const auto *chunk = frame<Fragment>(out->packet); chunk && chunk->index == 0)
+            if (const auto *chunk = frame<Fragment>(out->packet); chunk && chunk->offset == 0)
             {
                 if (!lost_first_chunk)
                     drop = lost_first_chunk = true;
@@ -423,13 +503,14 @@ void fragmented_half_close()
 void fragmented_credit_reservation()
 {
     Parameters limits;
-    limits.byte_credit = fragment_bytes * 2;
+    constexpr Number test_slice = 1024;
+    limits.byte_credit = test_slice * 2;
     limits.message_credit = 1;
     Pair pair(limits);
     pair.establish();
     // The tail alone must charge the full declared message and reserve its only slot.
     pair.server.receive(Packet{Kind::Short, 200, 10, 0, {}, {
-        Fragment{Channel::ReliableOrdered, 0, fragment_bytes * 2, 1, Bytes(fragment_bytes, 2)}}}, pair.now);
+        Fragment{Channel::ReliableOrdered, 0, test_slice * 2, test_slice, Bytes(test_slice, 2)}}}, pair.now);
     check(!pair.server.take_delivery(pair.now), "partial message escaped the inbox");
     pair.server.receive(Packet{Kind::Short, 200, 11, 0, {}, {
         Data{Channel::ReliableUnordered, 0, Bytes{3}}}}, pair.now);
@@ -474,6 +555,8 @@ int main()
         receive_storage_reclaims_gaps();
         close_retries_and_receive_retention();
         simultaneous_close();
+        packed_fragments_and_probes();
+        ack_intervals_and_persistent_loss();
         fragmented_half_close();
         fragmented_credit_reservation();
         std::cout << "Transport simulations passed\n";

@@ -240,6 +240,7 @@ void print_result(const Options &o, TransportInfo info, Result &r, std::string_v
     {
         const auto blocked = [&](SendBlocker reason) { return d->blocker_ms[static_cast<unsigned>(reason)]; };
         std::cout << ",\"diagnostics\":{\"udp_payload_bytes_sent\":" << d->last.udp_payload_bytes_sent
+                  << ",\"udp_datagrams_sent\":" << d->last.udp_datagrams_sent
                   << ",\"reliable_frames_retransmitted\":" << d->last.reliable_frames_retransmitted
                   << ",\"retained_peak_bytes\":" << d->retained_peak_bytes
                   << ",\"retained_peak_messages\":" << d->retained_peak_messages

@@ -20,7 +20,7 @@ public:
 
     TransportInfo info() const override
     {
-        return {"custom", "wire-v3", "reliable message chunks", "frames share datagrams", false};
+        return {"custom", "wire-v4", "reliable byte slices", "rotating multi-frame packing", false};
     }
 
     void connect(const Address &remote) override { endpoint_.connect(ip(remote)); }
