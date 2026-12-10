@@ -3,6 +3,8 @@
 
 #include <exception>
 #include <iostream>
+#include <string_view>
+#include <vector>
 
 int main()
 {
@@ -24,13 +26,16 @@ int main()
             }
             else if (const auto *message = std::get_if<MessageReceived>(&*event))
             {
-                std::cout << "Received: ";
+                std::cout << "received: ";
                 std::cout.write(reinterpret_cast<const char *>(message->payload.data()),
                                 static_cast<std::streamsize>(message->payload.size()));
                 std::cout << '\n';
 
-                // Echo the payload on the same channel so the demo shows all four delivery modes.
-                if (!endpoint.send_message(message->peer, message->channel, message->payload))
+                // Prefix the echo while preserving its original delivery channel.
+                constexpr std::string_view response_prefix = "server: ";
+                std::vector<std::uint8_t> response(response_prefix.begin(), response_prefix.end());
+                response.insert(response.end(), message->payload.begin(), message->payload.end());
+                if (!endpoint.send_message(message->peer, message->channel, response))
                     std::cerr << "Echo queue is full\n";
             }
             else if (const auto *eof = std::get_if<PeerInputClosed>(&*event))

@@ -3,6 +3,8 @@
 
 #include <exception>
 #include <iostream>
+#include <string_view>
+#include <vector>
 
 int main(int argc, char *argv[])
 {
@@ -23,8 +25,21 @@ int main(int argc, char *argv[])
                 std::cout << "Connected " << connected->peer.address.to_string() << std::endl;
             else if (const auto *message = std::get_if<MessageReceived>(&*event))
             {
-                if (!endpoint.send_message(message->peer, message->channel, message->payload))
+                std::cout << "received: ";
+                std::cout.write(reinterpret_cast<const char *>(message->payload.data()),
+                                static_cast<std::streamsize>(message->payload.size()));
+                std::cout << '\n';
+
+                constexpr std::string_view response_prefix = "server: ";
+                std::vector<std::uint8_t> response(response_prefix.begin(), response_prefix.end());
+                response.insert(response.end(), message->payload.begin(), message->payload.end());
+                if (!endpoint.send_message(message->peer, message->channel, response))
                     std::cerr << "Echo send queue full for " << message->peer.address.to_string() << '\n';
+            }
+            else if (const auto *input_closed = std::get_if<PeerInputClosed>(&*event))
+            {
+                // The peer has flushed its requests. Finish the echo direction after queued echoes drain.
+                endpoint.finish_sending(input_closed->peer);
             }
             else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
             {

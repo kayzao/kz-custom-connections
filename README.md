@@ -113,9 +113,17 @@ python3 bench/report.py output/bench/competing-load.jsonl \
   --csv output/bench/competing-load.csv
 ```
 
-The runner appends JSON Lines records and records failed trials before returning
-a nonzero status. The report prints trial medians and ranges. A graph can be
-created with `--plot output/bench/goodput.svg --metric goodput_mbps` after
-installing Matplotlib in the Python environment. See
-[the benchmark runbook](docs/benchmark_plan.md) for measurement details,
-network setup, and interpretation guidance.
+The runner appends JSONL records. Generate separate PNGs for goodput, latency,
+delivery, CPU time, and other available metrics with Matplotlib installed in
+your Python environment.
+
+```sh
+python3 bench/report.py output/bench/all-protocols.jsonl \
+  --plots-dir output/bench/all-protocols-png
+```
+
+Pass multiple JSONL paths to compare saved runs. Add `--sample-ms 250` to
+`bench/run.py` to record time series in a new run. Add `--diagnostics` for
+custom sender plots such as queue retention, datagrams, retransmissions, and
+time spent waiting on flow credit, congestion, pacing, or the socket. See the
+[benchmark runbook](docs/benchmark_plan.md#generate-png-reports) for details.

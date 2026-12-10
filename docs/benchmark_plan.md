@@ -117,11 +117,36 @@ python3 bench/run.py --binary build/bench/bench/transport_bench \
 All four backends run all four workloads. The runner rotates backend order
 between repetitions. Pass `--bulk-bytes` more than once to sweep message
 sizes. Failed trials are recorded separately in JSONL and the runner returns
-a nonzero exit status after completing the matrix. `report.py --plot
-output/bench/goodput.svg --metric goodput_mbps` requires
-Matplotlib in the Python environment. The plot shows the trial median and full
-range. The reported median of per-trial p99s is distinct from a p99 over all
-packets.
+a nonzero exit status after completing the matrix.
+
+## Generate PNG reports
+
+Install Matplotlib in your Python environment to generate figures. You can
+pass multiple JSONL files to compare recorded backends, builds, and workloads.
+
+```sh
+python3 bench/report.py output/bench/comparison.jsonl \
+  --plots-dir output/bench/comparison-png
+```
+
+Each summary page shows up to six workload and flow panels with a shared scale
+per metric and run configuration. Dots show trial medians and whiskers show the
+full range. A median of trial p99s differs from a p99 over all echoes.
+`--plot FILE --metric METRIC` still selects one metric and adds numbered
+sibling files when it needs more pages.
+
+For time plots, run the benchmark with `--sample-ms 250`. Each line represents
+one trial and the x-axis starts at the measured phase. Bulk receipt rate uses
+cumulative application receipts **as observed by the client**. It includes
+receipt feedback delays, so short intervals can look bursty. Echo p99 uses the
+echoes observed within the interval. Empty intervals have no RTT point.
+Older JSONL files still produce comparison PNGs.
+
+With `--diagnostics`, the custom adapter adds summary charts for peak retained
+bytes, retransmissions, datagram overhead, and sampled send blockers. With
+both options enabled, it also records retained bytes and cumulative datagrams
+and retransmissions over time. Summary goodput uses the server's measured
+delivery span and remains the metric for comparing trial totals.
 
 ## Sweep offered load and packet sizes
 
