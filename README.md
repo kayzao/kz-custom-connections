@@ -113,6 +113,15 @@ python3 bench/report.py output/bench/competing-load.jsonl \
   --csv output/bench/competing-load.csv
 ```
 
+```sh
+python3 bench/run.py --binary build/bench-all/bench/transport_bench \
+  --backend custom --backend enet --backend gns --backend quic \
+  --quic-cert output/bench/tls/cert.pem \
+  --quic-key output/bench/tls/key.pem \
+  --quic-trust output/bench/tls/cert.pem \
+  --output output/bench/all-protocols.jsonl --repeats 3 --sample-ms 250 --diagnostics
+```
+
 The runner appends JSONL records. Generate separate PNGs for goodput, latency,
 delivery, CPU time, and other available metrics with Matplotlib installed in
 your Python environment.
