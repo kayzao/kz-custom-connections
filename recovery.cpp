@@ -25,12 +25,6 @@ namespace transport
         constexpr auto persistent_congestion_pto_count = 3; // Sustained loss over three base PTO periods collapses the window.
         constexpr auto retired_packet_lifetime = 30s; // Time to match late ACKs to retired transmissions.
 
-        bool covered(std::span<const Ack> acks, Number pn)
-        {
-            return std::ranges::any_of(acks, [pn](const Ack &ack)
-                                       { return ack.covers(pn); });
-        }
-
         std::uint16_t delay_field(Time arrival, Time now)
         {
             const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(now - arrival).count();
@@ -57,7 +51,42 @@ namespace transport
         }
         if (pending_.empty())
             deadline_.reset();
-        arrivals_.emplace(pn, now);
+
+        // Determine the first retained packet number.
+        const auto first_retained = largest_.value() >= receive_history_size
+            ? static_cast<Number>(*largest_ - receive_history_size + 1) : Number{0};
+
+        // Remove any receive intervals that are completely below the first retained packet number, and adjust any interval that partially overlaps it.
+        while (!ranges_.empty() && ranges_.begin()->second < first_retained)
+            ranges_.erase(ranges_.begin());
+        // If the lowest retained range starts before the first retained packet number, adjust its start to the first retained packet number.
+        if (!ranges_.empty() && ranges_.begin()->first < first_retained)
+        {
+            auto first = ranges_.extract(ranges_.begin());
+            first.key() = first_retained;
+            ranges_.insert(std::move(first));
+        }
+
+        if (too_old(pn) || !arrivals_.emplace(pn, now).second)
+            return;
+        auto right = ranges_.upper_bound(pn);
+        auto left = right == ranges_.begin() ? ranges_.end() : std::prev(right);
+        const bool joins_left = left != ranges_.end() && std::uint64_t{left->second} + 1 == pn;
+        const bool joins_right = right != ranges_.end() && std::uint64_t{pn} + 1 == right->first;
+        if (joins_left)
+        {
+            left->second = joins_right ? right->second : pn;
+            if (joins_right)
+                ranges_.erase(right);
+        }
+        else if (joins_right)
+        {
+            auto range = ranges_.extract(right);
+            range.key() = pn;
+            ranges_.insert(std::move(range));
+        }
+        else
+            ranges_.emplace(pn, pn);
         if (!eliciting)
             return;
         pending_.insert(pn);
@@ -86,27 +115,27 @@ namespace transport
             deadline_ = now;
     }
 
-    /** Builds the next bounded ACK from pending history, avoiding ranges already staged in this packet. */
+    /** Selects retained intervals that have pending numbers outside the staged ACKs. */
     std::optional<Ack> ReceiveHistory::make_ack(Time now, std::size_t max_ranges, const std::vector<Ack> &staged) const
     {
-        if (max_ranges == 0)
-            return std::nullopt;
         std::vector<Range> ranges;
-        // Select the oldest pending blocks first, then serialize in descending wire order.
-        for (auto entry = arrivals_.begin(); entry != arrivals_.end();)
+        for (auto pending = pending_.begin(); pending != pending_.end() && ranges.size() < max_ranges;)
         {
-            Range range{entry->first, entry->first};
-            bool needed = pending_.contains(range.first) && !covered(staged, range.first);
-            for (++entry; entry != arrivals_.end() && std::uint64_t{range.last} + 1 == entry->first; ++entry)
+            const auto pn = *pending;
+            const auto range = std::prev(ranges_.upper_bound(pn));
+            // Jump over an already staged portion instead of revisiting each packet number.
+            std::optional<Number> staged_end;
+            for (const auto &ack : staged)
+                for (const auto &part : ack.ranges)
+                    if (part.first <= pn && pn <= part.last)
+                        staged_end = std::max(staged_end.value_or(pn), part.last);
+            if (staged_end)
+                pending = pending_.upper_bound(*staged_end);
+            else
             {
-                range.last = entry->first;
-                needed |= pending_.contains(range.last) && !covered(staged, range.last);
+                ranges.push_back({range->first, range->second});
+                pending = pending_.upper_bound(range->second);
             }
-            if (!needed)
-                continue;
-            ranges.push_back(range);
-            if (ranges.size() >= max_ranges)
-                break;
         }
         if (ranges.empty())
             return std::nullopt;
@@ -149,7 +178,8 @@ namespace transport
         last_ack_eliciting_send_ = now;
         last_sent_ = pn;
         in_flight_ += packet.bytes;
-        ++active_;
+        active_packets_.insert(pn);
+        unacknowledged_.insert(pn);
         sent_.emplace(pn, Entry{std::move(packet)});
         if (probe)
             probe_count_ = std::min(probe_count_ + 1, max_probe_backoff_exponent);
@@ -196,6 +226,13 @@ namespace transport
         cwnd_ += increase;
     }
 
+    void Recovery::on_ack_only_sent(Number pn)
+    {
+        unacked_ack_only_.insert(pn);
+        if (unacked_ack_only_.size() > retired_packet_limit)
+            unacked_ack_only_.erase(unacked_ack_only_.begin());
+    }
+
     /**
      * Processes received ACK ranges against the sent-packet ledger.
      *
@@ -208,24 +245,40 @@ namespace transport
     {
         if (acks.empty())
             return {};
+        std::vector<Range> ranges;
         for (const auto &ack : acks)
-            largest_acked_ = std::max(ack.ranges.front().last, largest_acked_.value_or(0));
+            ranges.insert(ranges.end(), ack.ranges.begin(), ack.ranges.end());
+        if (ranges.empty())
+            return {};
+        std::ranges::sort(ranges, {}, &Range::first);
 
-        // Intersect received ranges with our bounded ledger, including records declared lost.
+        // Visit each acknowledged span once, in send order, even if ACK frames overlap.
         std::vector<Transmission> newly_acked;
-        for (auto &[pn, entry] : sent_)
+        for (std::size_t i = 0; i < ranges.size();)
         {
-            if (entry.state == State::Acked || !covered(acks, pn))
-                continue;
-            if (entry.state == State::InFlight)
+            auto range = ranges[i++];
+            while (i < ranges.size() && ranges[i].first <= range.last)
+                range.last = std::max(range.last, ranges[i++].last);
+            largest_acked_ = std::max(range.last, largest_acked_.value_or(0));
+            unacked_ack_only_.erase(unacked_ack_only_.lower_bound(range.first),
+                                     unacked_ack_only_.upper_bound(range.last));
+
+            auto item = unacknowledged_.lower_bound(range.first);
+            while (item != unacknowledged_.end() && *item <= range.last)
             {
-                in_flight_ -= entry.transmission.bytes;
-                --active_;
-                grow_window(entry.transmission);
-                retired_.emplace_back(now, pn);
+                const auto pn = *item;
+                auto &entry = sent_.at(pn);
+                item = unacknowledged_.erase(item);
+                if (entry.state == State::InFlight)
+                {
+                    in_flight_ -= entry.transmission.bytes;
+                    active_packets_.erase(pn);
+                    grow_window(entry.transmission);
+                    retired_.emplace_back(now, pn);
+                }
+                entry.state = State::Acked;
+                newly_acked.push_back(entry.transmission);
             }
-            entry.state = State::Acked;
-            newly_acked.push_back(entry.transmission);
         }
         if (!newly_acked.empty())
         {
@@ -247,7 +300,6 @@ namespace transport
     /**
      * Calculates the loss delay based on the latest RTT and smoothed RTT, applying a time threshold to determine when a packet is considered lost.
      */
-    /** Computes the RTT-based time threshold used alongside packet-threshold loss detection. */
     Duration Recovery::loss_delay() const
     {
         const auto threshold = time_threshold_numerator * std::max(latest_rtt_, srtt_) / time_threshold_denominator;
@@ -256,8 +308,9 @@ namespace transport
 
     /**
      * Calculates the base probe timeout (PTO) based on the smoothed RTT, RTT variance, and maximum ACK delay.
+     *
+     * Formula: base_pto = srtt + max(4 * rttvar, granularity) + max_ack_delay
      */
-    /** Computes the base probe timeout from smoothed RTT, RTT variance, clock granularity, and ACK delay. */
     Duration Recovery::base_pto() const { return srtt_ + std::max(pto_variance_factor * rttvar_, Duration{granularity}) + max_ack_delay; }
 
     /**
@@ -266,27 +319,31 @@ namespace transport
     std::vector<Transmission> Recovery::detect_loss(Time now)
     {
         std::vector<Transmission> lost;
+        // If no packets have been acknowledged yet, we cannot determine loss, so return an empty vector.
         if (!largest_acked_)
             return lost;
         const auto delay = loss_delay();
-        // Iterate through sent packets in order, marking those that are considered lost based on the loss delay and packet loss threshold. 
-        // Update the in-flight bytes and active count accordingly, and add lost transmissions to the result vector.
-        for (auto &[pn, entry] : sent_)
+        // Send times increase with packet number. Once the oldest surviving packet
+        // meets neither threshold, every later in-flight packet is also too young.
+        while (!active_packets_.empty())
         {
+            const auto active = active_packets_.begin();
+            const auto pn = *active;
             if (pn >= *largest_acked_)
                 break;
-            if (entry.state != State::InFlight)
-                continue;
+            auto &entry = sent_.at(pn);
             if (*largest_acked_ - pn < packet_loss_threshold && entry.transmission.time + delay > now)
-                continue;
+                break;
             entry.state = State::Lost;
             in_flight_ -= entry.transmission.bytes;
-            --active_;
+            active_packets_.erase(active);
             retired_.emplace_back(now, pn);
             lost.push_back(entry.transmission);
         }
         if (!lost.empty())
         {
+
+            // If the largest lost packet is beyond the current recovery boundary, update the recovery boundary to the last sent packet, reduce the congestion window, and set the slow-start threshold.
             if (!recovery_boundary_ || lost.back().number > *recovery_boundary_)
             {
                 recovery_boundary_ = last_sent_;
@@ -294,6 +351,7 @@ namespace transport
                 ssthresh_ = cwnd_;
                 fractional_growth_ = 0;
             }
+            // Check for persistent congestion after detecting losses, which may further reduce the congestion window if sustained loss is observed.
             check_persistent_congestion();
         }
         expire_retired(now);
@@ -302,6 +360,8 @@ namespace transport
 
     /**
      * Checks sent packets for sustained period of lost packets. If persistent congestion is detected, it collapses the congestion window and sets a boundary to prevent further reductions in the same recovery epoch.
+     *
+     * Requires a span of lost ACK-eliciting packets covering at least three base PTO intervals.
      */
     void Recovery::check_persistent_congestion()
     {
@@ -310,14 +370,24 @@ namespace transport
         std::optional<Time> start;
         std::optional<Number> previous;
         // Loops over packets in order, looking for contiguous lost packets that exceed the persistent congestion threshold
-        for (const auto &[pn, entry] : sent_)
+        // Exclude earlier recovery epochs that already collapsed the window.
+        const auto first = persistent_boundary_ ? sent_.upper_bound(*persistent_boundary_) : sent_.begin();
+        for (auto item = first; item != sent_.end(); ++item)
         {
-            // Disregard PNs before boundary, preventing old losses from collapsing the window again.
-            if (persistent_boundary_ && pn <= *persistent_boundary_)
-                continue;
-            // A gap in retained evidence cannot prove persistent congestion.
-            if (previous && std::uint64_t{*previous} + 1 != pn)
-                start.reset();
+            const auto &[pn, entry] = *item;
+            // A known unacknowledged ACK-only send does not interrupt the loss span.
+            if (start && previous && std::uint64_t{*previous} + 1 < pn)
+            {
+                auto expected = std::uint64_t{*previous} + 1;
+                auto ack_only = unacked_ack_only_.lower_bound(static_cast<Number>(expected));
+                while (expected < pn && ack_only != unacked_ack_only_.end() && *ack_only == expected)
+                {
+                    ++expected;
+                    ++ack_only;
+                }
+                if (expected != pn)
+                    start.reset();
+            }
             previous = pn;
             if (entry.state != State::Lost || entry.transmission.time < *first_sample_)
             {
@@ -340,22 +410,19 @@ namespace transport
     /** Returns the next time-threshold loss deadline, if an acknowledged later packet enables loss detection. */
     std::optional<Time> Recovery::loss_deadline() const
     {
-        if (!largest_acked_)
+        if (!largest_acked_ || active_packets_.empty() || *active_packets_.begin() >= *largest_acked_)
             return std::nullopt;
-        for (const auto &[pn, entry] : sent_)
-        {
-            if (pn >= *largest_acked_)
-                break;
-            if (entry.state == State::InFlight)
-                return entry.transmission.time + loss_delay();
-        }
-        return std::nullopt;
+        return sent_.at(*active_packets_.begin()).transmission.time + loss_delay();
     }
 
-    /** Returns the exponentially backed-off PTO deadline while ACK-eliciting packets remain in flight. */
+    /**
+     * Returns the exponentially backed-off PTO deadline while ACK-eliciting packets remain in flight.
+     *
+     * Calculation formula: last_ack_eliciting_send + base_pto * 2^probe_count
+     */
     std::optional<Time> Recovery::probe_deadline() const
     {
-        if (active_ == 0 || loss_deadline())
+        if (active_packets_.empty() || loss_deadline())
             return std::nullopt;
         return last_ack_eliciting_send_ + base_pto() * (1u << probe_count_);
     }
@@ -366,6 +433,7 @@ namespace transport
         while (!retired_.empty() && (retired_.front().first + retired_packet_lifetime <= now ||
                                     retired_.size() > retired_packet_limit))
         {
+            unacknowledged_.erase(retired_.front().second);
             sent_.erase(retired_.front().second);
             retired_.pop_front();
         }

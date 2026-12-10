@@ -124,8 +124,8 @@ namespace transport
             for (const auto &id : packet.fragments)
             {
                 const auto entry = reliable_.find(id.message);
-                if (entry != reliable_.end() && !entry->second.acked_fragments.test(id.index))
-                    entry->second.retry_fragments.set(id.index);
+                if (entry != reliable_.end() && entry->second.fragments.contains(id.offset))
+                    entry->second.retry_fragments.insert(id.offset);
             }
             if (packet.credit && !covers(acknowledged_credit_, *packet.credit))
                 schedule_credit(now);

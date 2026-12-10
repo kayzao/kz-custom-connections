@@ -25,3 +25,5 @@ compile_commands.json
 .DS_Store
 
 output
+
+bench/__pycache__

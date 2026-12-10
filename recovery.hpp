@@ -36,7 +36,8 @@ namespace transport
 
     private:
         static constexpr std::size_t receive_history_size = 4096; // PN replay window and source of ACK ranges.
-        std::map<Number, Time> arrivals_;
+        std::map<Number, Time> arrivals_; // Retained packet numbers and their arrival times, ordered by packet number.
+        std::map<Number, Number> ranges_; // Inclusive receive intervals keyed by first packet.
         std::set<Number> pending_;
         std::optional<Number> largest_;
         std::optional<Time> deadline_;
@@ -53,7 +54,7 @@ namespace transport
     struct FragmentId
     {
         MessageId message;
-        std::uint16_t index;
+        Number offset;
     };
 
     /** Sent packet record used for ACK processing, loss detection, and congestion accounting. */
@@ -72,6 +73,7 @@ namespace transport
     {
     public:
         void on_sent(Transmission transmission, bool probe);
+        void on_ack_only_sent(Number pn);
         std::vector<Transmission> on_ack(std::span<const Ack> acks, Time now);
         std::vector<Transmission> detect_loss(Time now);
         std::optional<Time> loss_deadline() const;
@@ -80,7 +82,7 @@ namespace transport
         std::size_t available() const;
         std::size_t in_flight() const { return in_flight_; }
         std::size_t cwnd() const { return cwnd_; }
-        bool has_room() const { return active_ < outstanding_packet_limit; }
+        bool has_room() const { return active_packets_.size() < outstanding_packet_limit; }
 
     private:
         static constexpr std::size_t outstanding_packet_limit = 4096; // Bound the sent ledger before ACK or loss.
@@ -110,8 +112,9 @@ namespace transport
         void expire_retired(Time now);
         void check_persistent_congestion();
 
-        std::map<Number, Entry> sent_;
-        std::deque<std::pair<Time, Number>> retired_;
+        std::map<Number, Entry> sent_; // Sent-packet ledger, ordered by packet number, bounded by outstanding_packet_limit.
+        std::deque<std::pair<Time, Number>> retired_; // Retired packet numbers and their send times, used to match late ACKs and bound the ledger.
+        std::set<Number> unacked_ack_only_; // Known gaps that can be crossed when checking sustained loss.
         std::optional<Number> largest_acked_;
         std::optional<Number> last_sent_;
         std::optional<Number> recovery_boundary_;
@@ -120,11 +123,12 @@ namespace transport
         Time last_ack_eliciting_send_{};
         Time next_send_ = Time::min();
         Duration latest_rtt_ = initial_rtt;
-        Duration srtt_ = initial_rtt;
+        Duration srtt_ = initial_rtt; // Smoothed RTT estimate, updated with each new RTT sample.
         Duration rttvar_ = srtt_ / initial_rtt_variance_divisor;
         Duration min_rtt_ = Duration::max();
         std::size_t in_flight_ = 0;
-        std::size_t active_ = 0;
+        std::set<Number> unacknowledged_; // In-flight and retained lost records that can still match an ACK.
+        std::set<Number> active_packets_; // In-flight packet numbers only, ordered by send sequence.
         std::size_t cwnd_ = initial_window_packets * datagram_limit;
         std::size_t ssthresh_ = std::numeric_limits<std::size_t>::max(); // No slow-start cap until the first loss.
         std::uint64_t fractional_growth_ = 0;

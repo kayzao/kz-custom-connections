@@ -83,6 +83,9 @@ namespace transport
          */
         void submitted(const Outbound &outbound, Time now);
 
+        void enable_send_statistics() { send_statistics_.emplace(); }
+        PeerSendStatistics send_statistics(Time now, bool socket_blocked) const;
+
         /** Returns the next deadline that needs service. While the socket is blocked, considers timers only. */
         std::optional<Time> wakeup(Time now, bool send_blocked) const;
 
@@ -149,15 +152,16 @@ namespace transport
             Bytes bytes; ///< Payload retained for retransmission.
             Time committed_at; ///< Time first committed to a successfully sent packet.
             bool retry = false; ///< Whole DATA retry flag.
-            std::size_t next_fragment = 0;
-            std::bitset<max_fragments> retry_fragments{};
-            std::bitset<max_fragments> acked_fragments{};
+            Number next_offset = 0; ///< First byte not yet submitted as a fragment.
+            std::size_t acknowledged_bytes = 0;
+            std::map<Number, std::size_t> fragments; ///< Unacknowledged slices with stable boundaries.
+            std::set<Number> retry_fragments; ///< Offsets made eligible by loss detection.
         };
         struct Assembly
         {
             Inbox::SlotId slot;
             Number total;
-            std::bitset<max_fragments> received{};
+            std::map<Number, Number> received; ///< Nonoverlapping byte ranges, with exclusive ends.
         };
 
         struct FinSend
@@ -239,11 +243,21 @@ namespace transport
         /** Packs pending ACK ranges within the remaining byte budget, accounting for ACKs already in the packet. */
         void append_acks(Packet &packet, Time now, std::size_t budget) const;
 
-        /** Selects a DATA or FRAGMENT frame for a channel within the packet budget and staged credit. */
-        std::optional<Frame> next_data(Channel channel, Credit staged, std::size_t budget) const;
+        /** Send progress staged while building a packet, before the socket accepts it. */
+        struct StagedData
+        {
+            Credit credit{};
+            std::array<std::size_t, channels> queued{}; ///< Queue entries started by this packet.
+            std::array<bool, channels> partial{}; ///< A newly staged message has bytes left for later packets.
+            // A whole DATA message and its first fragment both use offset zero.
+            std::map<std::pair<MessageId, Number>, std::size_t> selected;
+        };
+        std::optional<Frame> next_data(Channel channel, const StagedData &staged, std::size_t budget,
+                                       bool probe_retry = false) const;
+        void append_data(Packet &packet, std::size_t &budget, bool probe_retry) const;
 
-        /** Copies the indexed chunk into a frame if the index is valid and the frame fits the remaining budget. */
-        static std::optional<Fragment> make_fragment(MessageId id, const Bytes &bytes, std::size_t chunk, std::size_t budget);
+        /** Copies a byte slice into a frame if it fits the remaining budget. */
+        static std::optional<Fragment> make_fragment(MessageId id, const Bytes &bytes, Number offset, std::size_t size, std::size_t budget);
 
         /** Moves the queued message into reliable tracking and charges its full credit on first submission. */
         ReliableSend &begin_reliable(MessageId id, Time now);
@@ -261,7 +275,7 @@ namespace transport
         void commit_data(const Data &data, Time now);
 
         /** Checks sequence availability, staged credit, and reliable send-window space for a new message. */
-        bool can_commit(Channel channel, std::size_t bytes, Credit staged) const;
+        bool can_commit(Channel channel, std::size_t bytes, Credit staged, std::uint64_t sequence) const;
 
         /** Detects packet loss and makes still-outstanding messages, fragments, and credit updates eligible to retry. */
         void schedule_loss(Time now);
@@ -310,6 +324,7 @@ namespace transport
         std::optional<Number> latest_sequenced_;
         std::size_t queued_bytes_ = 0;
         std::size_t queued_messages_ = 0;
+        std::optional<PeerSendStatistics> send_statistics_;
         unsigned next_channel_ = 0;
 
         Credit sent_total_{};

@@ -9,7 +9,7 @@ using namespace std::chrono_literals;
 
 namespace
 {
-    constexpr auto echo_and_close_timeout = 45s; // Allow time for handshake, message recovery, and graceful close.
+    constexpr auto echo_and_close_timeout = 45s; // Allow time for handshake, message recovery, and directional close.
     constexpr std::string_view default_message = "hi"; // Payload for an argument-free demo run.
     constexpr std::string_view default_channel_name = "ro"; // Use reliable ordered delivery by default.
 }
@@ -34,6 +34,7 @@ int main(int argc, char *argv[])
         const auto peer = endpoint.connect(Ipv4Address::parse(argc > 1 ? argv[1] : demo::loopback_ip, demo::server_port));
         const std::string_view message = argc > 2 ? argv[2] : default_message;
         bool received = false;
+        bool input_closed = false;
         const auto deadline = std::chrono::steady_clock::now() + echo_and_close_timeout;
         while (std::chrono::steady_clock::now() < deadline)
         {
@@ -44,6 +45,8 @@ int main(int argc, char *argv[])
                 // The client can queue data after ACCEPT. The transport attaches proof until confirmed.
                 if (!endpoint.send_message(peer, channel, {reinterpret_cast<const std::uint8_t *>(message.data()), message.size()}))
                     throw std::runtime_error("send queue full");
+                // FIN says no more requests are coming. Keep receiving the server's echo direction.
+                endpoint.finish_sending(peer);
             }
             else if (const auto *reply = std::get_if<MessageReceived>(&*event))
             {
@@ -52,11 +55,14 @@ int main(int argc, char *argv[])
                                 static_cast<std::streamsize>(reply->payload.size()));
                 std::cout << '\n';
                 received = true;
-                endpoint.disconnect(peer);
+            }
+            else if (std::holds_alternative<PeerInputClosed>(*event))
+            {
+                input_closed = true;
             }
             else if (const auto *closed = std::get_if<PeerDisconnected>(&*event))
             {
-                if (received && closed->reason == DisconnectReason::None) return 0;
+                if (received && input_closed && closed->reason == DisconnectReason::None) return 0;
                 std::cerr << disconnect_reason_name(closed->reason) << '\n';
                 return 1;
             }
