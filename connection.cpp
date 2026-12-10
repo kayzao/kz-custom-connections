@@ -322,6 +322,11 @@ public:
 
     UdpSocket socket;
 
+    PeerSendStatistics send_statistics(PeerHandle handle)
+    {
+        return peer(handle).send_statistics(Clock::now(), blocked_);
+    }
+
 private:
     /** Active local connection: its pinned remote address and per-peer protocol state. */
     struct Entry
@@ -576,5 +581,9 @@ bool Endpoint::send_message(PeerHandle peer, Channel channel, std::span<const st
 void Endpoint::finish_sending(PeerHandle peer) { impl_->peer(peer).finish_sending(Clock::now()); }
 
 void Endpoint::disconnect(PeerHandle peer) { impl_->peer(peer).disconnect(Clock::now()); }
+
+void Endpoint::enable_send_statistics(PeerHandle peer) { impl_->peer(peer).enable_send_statistics(); }
+
+PeerSendStatistics Endpoint::send_statistics(PeerHandle peer) const { return impl_->send_statistics(peer); }
 
 std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds timeout) { return impl_->service(timeout); }

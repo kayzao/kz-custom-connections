@@ -1,6 +1,6 @@
 # Current UDP transport reference
 
-This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **3**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
+This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **4**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
 
 - [Wire format](#wire-format)
 - [Endpoint and handshake](#endpoint-and-handshake)
@@ -19,14 +19,14 @@ This repository implements a C++20, message-oriented transport over IPv4 UDP. Th
                                      [ transport header ][ frames if allowed ]
 ```
 
-The OS supplies the IPv4 and UDP headers. All multibyte fields in the UDP payload are unsigned and big-endian. Numbers in the diagrams are byte widths unless labeled as offsets. Fixed-width fields simplify bounds checks and decoding. The 1,200-byte UDP payload budget bounds parsing and reduces reliance on IP fragmentation. The library fragments large reliable messages across separate datagrams. It uses a fixed send limit and has no path MTU discovery.
+The OS supplies the IPv4 and UDP headers. All multibyte fields in the UDP payload are unsigned and big-endian. Numbers in the diagrams are byte widths unless labeled as offsets. Fixed-width fields simplify bounds checks and decoding. The 1,200-byte UDP payload budget bounds parsing and reduces reliance on IP fragmentation. The library can split reliable messages across datagrams and pack slices from different messages together. It uses a fixed send limit and has no path MTU discovery.
 
 ### Packet prefix and kinds
 
 ```text
 bit        7 6 | 5 4  | 3 2 1 0
 meaning    PN  | kind | reserved
-v3 value   1 0 | k k  | 0 0 0 0
+v4 value   1 0 | k k  | 0 0 0 0
 ```
 
 | Kind bits | Prefix | Code | Header | Legal contents |
@@ -43,11 +43,11 @@ Each sender starts its own 32-bit packet number (PN) space at zero for a connect
 ```text
 CONNECT · 30 bytes
 offset  0    1    2              6           10     14               28
-        [80][03][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
+        [80][04][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
 
 CONNECT_ACCEPT · 42 bytes with the emitted one-range ACK
 offset  0    1    2           6           10     14               28
-        [90][03][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
+        [90][04][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
 
 SHORT · 9-byte header plus frames
 offset  0    1           5      9
@@ -83,7 +83,7 @@ Body length excludes the three-byte frame header. Lengths let the decoder check 
 | `011` | PING (`Ping`) | `18` | 0 |
 | `100` | CLOSE (`Close`) | `20` | 2 |
 | `101` | FIN (`Fin`) | `28` | 8 |
-| `110` | FRAGMENT (`Fragment`) | `30` or `70` for reliable channels 0 and 1 | 10 plus chunk bytes |
+| `110` | FRAGMENT (`Fragment`) | `30` or `70` for reliable channels 0 and 1 | 12 plus slice bytes |
 | `111` | Reserved | — | Rejected |
 
 ```text
@@ -110,12 +110,12 @@ FIN
 [ 28 ][ 00 08 ][ reliable ordered final SEQ:4 ][ reliable unordered final SEQ:4 ]
 
 FRAGMENT
-[ 30 or 70 ][ body length:2 ][ message SEQ:4 ][ total bytes:4 ][ chunk index:2 ][ chunk payload ]
+[ 30 or 70 ][ body length:2 ][ message SEQ:4 ][ total bytes:4 ][ byte offset:4 ][ slice payload ]
 ```
 
 An ACK contains 1–32 inclusive ranges. Each starts at or below its end. Ranges are encoded from highest to lowest and must be disjoint and nonadjacent. Adjacent ranges can be represented by one range. ACK delay describes how long the largest PN in that frame waited since arrival. The 16-bit field saturates at 65,535 µs, which the sender treats as unsuitable for an RTT sample.
 
-The DATA limit reserves space for a 14-byte handshake ACK in a 1,200-byte SHORT. With the nine-byte short header, that leaves **1,170 bytes** of user payload on numbered channels and **1,174 bytes** on channel 2. The same ceiling applies after establishment to each DATA frame. Larger reliable messages use FRAGMENT.
+The DATA limit reserves space for a 14-byte handshake ACK in a 1,200-byte SHORT. With the nine-byte short header, that leaves **1,170 bytes** of user payload on numbered channels and **1,174 bytes** on channel 2. The same ceiling applies after establishment to each DATA frame. Larger reliable messages use FRAGMENT. A smaller reliable message can also use FRAGMENT to use space left in the current packet.
 
 Here is a complete 18-byte SHORT carrying reliable ordered SEQ 0 with the two ASCII bytes `hi`. The server CID is 200 (`C8`) and the sending PN is 2.
 
@@ -193,7 +193,7 @@ send_message(peer, channel, payload)
 
 `send_message()` copies the payload into the channel's FIFO. The peer may hold up to 512 KiB of payload and 8,192 messages across unsent work and retained reliable sends. A full local queue yields `false`. This is local admission, separate from permission to put a message on the wire. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
 
-The scheduler rotates among peers and among channel starting positions. It considers at most one DATA frame per channel when building a normal packet, preferring an eligible retransmission on that channel over its FIFO head. Whole messages or individual fragments are packed only when they fit. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
+The scheduler rotates among peers and among channel starting positions. It gives each channel a turn per pass and repeats while a pass adds a frame. Within each channel it considers eligible retransmissions before new data. It can fill leftover space with a slice of the next reliable message. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
 
 `prepare()` is a snapshot of what could be sent now. A successful `sendto()` commits the PN, SEQ and new reliable credit. Reliable payload moves to `ReliableSend` and stays there until acknowledged or the peer fails. Unreliable payload leaves the send queue on submission. This separation avoids consuming IDs or credit when the shared nonblocking socket cannot send.
 
@@ -228,7 +228,7 @@ Each call to `service_for()` services up to 64 receives per receive pass, runs p
 
 An ordinary packet ACK signals transport acceptance. In particular, the receiver has taken responsibility for its reliable DATA. It may have buffered an ordered message behind a gap or dropped an unreliable frame. An ACK supplies no application processing confirmation.
 
-`ReceiveHistory` retains the most recent 4,096 PN positions, including accepted ACK-only packets. In the ordinary case it schedules an ACK at the second pending ACK-eliciting packet or after 5 ms. Reordering, gaps, and eligible control packets can trigger earlier reporting. When space is limited, it selects older pending blocks first and serializes the ranges in descending order. ACKs can be piggybacked on data. Standalone ACKs bypass congestion accounting so feedback can make progress even when the congestion window is full, and are limited to 32 submissions per rolling 5 ms. ACK-only packets do not elicit an ACK themselves.
+`ReceiveHistory` retains the most recent 4,096 PN positions, including accepted ACK-only packets. In the ordinary case it schedules an ACK at the second pending ACK-eliciting packet or after 5 ms. Reordering, gaps, and eligible control packets can trigger earlier reporting. It maintains contiguous arrival intervals incrementally as packets arrive and expire. When space is limited, it selects older pending blocks first and serializes the ranges in descending order. ACKs can be piggybacked on data. Standalone ACKs bypass congestion accounting so feedback can make progress even when the congestion window is full, and are limited to 32 submissions per rolling 5 ms. ACK-only packets do not elicit an ACK themselves.
 
 ```mermaid
 sequenceDiagram
@@ -244,9 +244,9 @@ sequenceDiagram
     B->>A: ACK [21,22]
 ```
 
-Loss detection requires evidence of a later acknowledged PN. A still-outstanding older packet is lost when either its distance from the largest ACKed PN is at least 3 or its age reaches `max(1 ms, 9/8 × max(latest_RTT, smoothed_RTT))`. The time rule can fire on a timer after the later ACK. This tolerates some reordering while allowing a gap to be recovered without waiting indefinitely. The sender reschedules relevant reliable messages and unconfirmed credit. A retransmission uses a fresh PN, and the lost unreliable event in the diagram is not resent. Retained lost entries can still match a late ACK and complete the reliable message, without releasing flight bytes twice. Retired transmission records are bounded by 4,096 entries and a 30-second lifetime.
+Loss detection requires evidence of a later acknowledged PN. A still-outstanding older packet is lost when either its distance from the largest ACKed PN is at least 3 or its age reaches `max(1 ms, 9/8 × max(latest_RTT, smoothed_RTT))`. The time rule can fire on a timer after the later ACK. This tolerates some reordering while allowing a gap to be recovered without waiting indefinitely. The sender reschedules relevant reliable messages and unconfirmed credit. A retransmission uses a fresh PN, and the lost unreliable event in the diagram is not resent. Retained lost entries can still match a late ACK and complete the reliable message, without releasing flight bytes twice. Retired transmission records are bounded by 4,096 entries and a 30-second lifetime. The persistent congestion check can cross recorded, unacknowledged ACK-only packet numbers. An acknowledged packet or an unknown gap breaks the loss span.
 
-A **probe** is a SHORT built when the probe timeout (PTO) expires with ACK-eliciting traffic outstanding and no threshold-loss deadline. It always contains PING. PING makes the receiver promptly report retained receive ranges, so it can recover ACK feedback even when ordinary ACKs vanished. The probe attaches handshake proof if needed and can carry the oldest outstanding reliable message if it fits. Otherwise it can carry an outstanding credit update when eligible, or just PING, any required proof and available ACKs. A maximum-size message may fit with proof alone but fail to fit once the mandatory PING is included. That message remains eligible for later recovery. `Outbound::probe` is local metadata. PING also serves ordinary establishment, so a PING frame does not imply that its sender's PTO fired.
+A **probe** is a SHORT built when the probe timeout (PTO) expires with ACK-eliciting traffic outstanding and no threshold-loss deadline. It always contains PING. PING makes the receiver promptly report retained receive ranges, so it can recover ACK feedback even when ordinary ACKs vanished. The probe attaches handshake proof if needed and can carry an outstanding credit update. It then uses the same rotating packer as normal sends, first considering eligible data and then trying copies of still outstanding reliable data in the remaining space. A maximum-size message may fit with proof alone but fail to fit once the mandatory PING is included. That message remains eligible for later recovery. `Outbound::probe` is local metadata. PING also serves ordinary establishment, so a PING frame does not imply that its sender's PTO fired.
 
 ```text
 base PTO = smoothed RTT + max(4 × RTT variation, 1 ms) + 5 ms
@@ -297,26 +297,25 @@ With 64 peers and default settings, the reliable payload reservations alone can 
 The application sends one message and receives one event for it. Both reliable
 channels support messages up to 256 KiB, with a lower cap if the peer advertises a
 smaller initial reliable byte credit. The sender uses DATA for messages that
-already fit. A larger message uses one channel SEQ and zero-based chunk indices,
-with 1,024 bytes per chunk except for the final remainder. This fixed layout
-bounds reassembly metadata and removes ambiguity about which byte range a
-chunk represents. Unreliable messages continue to use single-datagram DATA.
+already fit. FRAGMENT carries a message sequence number, its total size, and the
+byte offset of the slice. The frame length determines the slice size. A new
+slice uses the available packet space, with a 256-byte minimum except at the
+end of a message. Retransmissions preserve the original slice boundaries.
+Unreliable messages use single-frame DATA.
 
 ```text
-Message (2,500 B, SEQ 7): [ chunk 0:1,024 ][ chunk 1:1,024 ][ chunk 2:452 ]
-Datagram PN 42: [ SHORT ][ FRAGMENT (SEQ 7, total 2,500, index 0, 1,024 B) ]
-Datagram PN 43: [ SHORT ][ FRAGMENT (SEQ 7, total 2,500, index 1, 1,024 B) ]
-Datagram PN 44: [ SHORT ][ FRAGMENT (SEQ 7, total 2,500, index 2,   452 B) ]
+Datagram PN 42: [ SHORT ][ FRAGMENT (SEQ 7, total 1,171, offset 0, 1,000 B) ]
+Datagram PN 43: [ SHORT ][ FRAGMENT (SEQ 7, offset 1,000, 171 B) ]
+                        [ FRAGMENT (SEQ 8, offset 0, 900 B) ]
 ```
 
-The first successful send charges full message byte and slot credit.
-The first fragment to arrive reserves the full inbox slot and byte range,
-regardless of its index. The inbox holds partial bytes and tracks received
-indices. Repeated chunks leave the original bytes in place. The packet ledger
-records the exact chunks that were sent, so loss retries missing chunks and a
-late ACK cancels any scheduled retry for that chunk. The sender keeps the
-original message until every chunk is ACKed. On completion, ordered messages
-still wait for earlier SEQs. Unordered messages become ready immediately.
+The first successful send charges full message byte and slot credit. The first
+slice to arrive reserves the full inbox slot regardless of its offset. The
+receiver merges covered byte ranges and copies only bytes it has not yet accepted.
+The packet ledger identifies transmitted slices by offset. A late ACK can cancel
+a retry, and the sender retains the message until all its bytes are acknowledged.
+Ordered messages still wait for earlier sequence numbers. Unordered messages
+become ready as soon as they are complete.
 Taking the completed message returns the full credit. In a disconnect,
 abandoned partial assemblies release their reservations and set
 `incomplete_receive`.
@@ -390,4 +389,4 @@ The [simple client](../examples/simple_client.cpp) and [simple server](../exampl
 | GameNetworkingSockets | Open or accept a connection, send reliable or unreliable messages, and poll for messages or state changes. | Both expose message choices. Valve's library also provides fragmentation and reassembly, prioritized/weighted lanes and packet encryption. Its local receive buffer limits have different semantics from the explicit cumulative grants here. [Valve overview](https://github.com/ValveSoftware/GameNetworkingSockets) |
 | KCP | Supply packet input, drive update timers and provide an output callback for a conversation. | KCP is a reliability engine that the caller integrates with its own datagram transport. Its windows count segments. This project owns the UDP socket, peer handshake and event loop integration, and exposes both reliable and unreliable channels on one connection. [KCP integration and configuration](https://github.com/skywind3000/kcp/blob/master/README.en.md) |
 
-These projects use distinct wire formats. A peer for this repository must implement the current v3 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.
+These projects use distinct wire formats. A peer for this repository must implement the current v4 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.

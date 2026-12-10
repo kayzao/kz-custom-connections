@@ -150,13 +150,17 @@ namespace transport
             if (type == FrameType::Fragment)
             {
                 Fragment fragment{channel, 0, 0, 0, {}};
+
+                // If fragment's fields are invalid or the payload is empty or exceeds the remaining bytes, return std::nullopt
                 if (!reliable(channel) || !body.read(fragment.sequence) || !body.read(fragment.total) ||
-                    !body.read(fragment.index) || fragment.total <= message_limit(channel) ||
-                    fragment.total > reliable_message_limit || fragment.index >= fragment_count(fragment.total))
+                    !body.read(fragment.offset) || fragment.total > reliable_message_limit ||
+                    fragment.offset >= fragment.total)
                     return std::nullopt;
-                const auto offset = fragment.index * fragment_bytes;
+
                 const auto payload = body.remaining();
-                if (payload.size() != std::min(fragment_bytes, fragment.total - offset))
+                const auto remaining = fragment.total - fragment.offset;
+                if (payload.empty() || payload.size() > remaining ||
+                    (payload.size() < minimum_fragment_payload && payload.size() != remaining))
                     return std::nullopt;
                 fragment.payload.assign(payload.begin(), payload.end());
                 return fragment;
@@ -260,7 +264,7 @@ namespace transport
                 {
                     append(bytes, value.sequence);
                     append(bytes, value.total);
-                    append(bytes, value.index);
+                    append(bytes, value.offset);
                     bytes.insert(bytes.end(), value.payload.begin(), value.payload.end());
                 } }, frame);
         }
