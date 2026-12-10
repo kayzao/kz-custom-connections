@@ -27,3 +27,5 @@ compile_commands.json
 output
 
 bench/__pycache__
+
+.venv
