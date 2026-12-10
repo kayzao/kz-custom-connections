@@ -14,8 +14,17 @@ def metric_values(record):
     yield "goodput_mbps", record.get("bulk_goodput_mbps")
     yield "setup_ms", record["setup_ms"]
     yield "client_cpu_ms", record["client_cpu_ms"]
+    yield "drain_ms", record.get("drain_ms")
+    if record.get("bulk_queued"):
+        yield "bulk_outstanding_peak_kib", record["bulk_outstanding_peak_bytes"] / 1024
+    if (diag := record.get("diagnostics")) and record.get("bulk_delivered_bytes"):
+        # The sender counters cover the offer interval while delivery counts include drain.
+        if "udp_datagrams_sent" in diag:
+            yield "offer_dgrams_per_bulk_mib", diag["udp_datagrams_sent"] * 1024**2 / record["bulk_delivered_bytes"]
     yield "p99_rtt_ms", record["rtt"]["p99_ms"]
     if record["updates_offered"]:
+        yield "updates_missed_pct", 100 * record["updates_missed"] / record["updates_offered"]
+        yield "updates_rejected_pct", 100 * record["updates_rejected"] / record["updates_offered"]
         yield "updates_delivered_pct", 100 * record["updates_delivered"] / record["updates_offered"]
         yield "update_echo_pct", 100 * record["rtt"]["samples"] / record["updates_offered"]
 
@@ -61,6 +70,7 @@ def plot(rows, path, metric):
     if not rows:
         raise ValueError(f"no rows contain metric {metric}")
     labels = [f"{r['transport']} {r['version']} · {r['workload']} · {r['message_bytes']} B"
+              f" · cap {r['flight_bytes'] / 1024:g} KiB · {r['update_hz']} Hz"
               f" · {r['path']} · flow {r['flow']} · {r['revision'][:8]}" for r in rows]
     values = [r["median"] for r in rows]
     error = [[r["median"] - r["minimum"] for r in rows], [r["maximum"] - r["median"] for r in rows]]
@@ -91,7 +101,8 @@ def main():
     for r in rows:
         print(f"{r['transport']:8} {r['workload']:9} {r['message_bytes']:>6} B  flow {r['flow']}/{r['flows']}  "
               f"{r['metric']:23} {r['median']:9.3f}  [{r['minimum']:.3f}, {r['maximum']:.3f}]"
-              f"  n={r['trials']}  {r['path']}")
+              f"  n={r['trials']}  cap={r['flight_bytes'] / 1024:g} KiB  "
+              f"rate={r['update_hz']} Hz  {r['path']}")
     if args.plot:
         plot(rows, args.plot, args.metric)
 

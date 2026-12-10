@@ -24,7 +24,7 @@ Builds with different dependency versions belong in separate result groups.
 
 | Transport | Reliable ordered | Unreliable unordered | Other comparison details |
 |---|---|---|---|
-| Custom | `ReliableOrdered` | `UnreliableUnordered` | Plaintext direct UDP, 1,200-byte UDP payload cap, reliable fragment frames. |
+| Custom | `ReliableOrdered` | `UnreliableUnordered` | Plaintext direct UDP, 1,200-byte UDP payload cap, byte-offset slices of reliable messages, and multiple frames per channel per packet. |
 | ENet | Reliable on channel 0 | Unsequenced on channel 1 | Plaintext direct UDP, native fragmentation, command batching, and unreliable throttling. |
 | GameNetworkingSockets | Reliable messages on lane 0 | Unreliable messages on lane 1 | Encrypted direct IP, two equally weighted lanes, native segmentation, and Nagle disabled. |
 | QUIC | One bidirectional QUIC stream with a four-byte message length prefix | RFC 9221 DATAGRAM frames | TLS certificate and IP verification, native QUIC packetization. |
@@ -122,6 +122,36 @@ output/bench/goodput.svg --metric goodput_mbps` requires
 Matplotlib in the Python environment. The plot shows the trial median and full
 range. The reported median of per-trial p99s is distinct from a p99 over all
 packets.
+
+## Sweep offered load and packet sizes
+
+Repeat `--bulk-bytes`, `--flight-bytes`, or `--update-hz` to run combinations
+of those settings. The flight cap limits application bytes awaiting receipts,
+and the update rate controls scheduled unreliable offers. The runner skips cap
+sweeps for baseline and update-rate sweeps for baseline and bulk, where those
+settings do not change traffic.
+
+```sh
+# Expose packetization overhead without periodic updates.
+python3 bench/run.py --binary build/bench-datagram/bench/transport_bench \
+  --workload bulk --bulk-bytes 1170 --bulk-bytes 1171 \
+  --repeats 3 --diagnostics --output output/bench/fragment-boundary.jsonl
+
+# Measure the latency and goodput tradeoff under two concurrent clients.
+python3 bench/run.py --binary build/bench-datagram/bench/transport_bench \
+  --workload competing --bulk-bytes 1024 \
+  --flight-bytes 65536 --flight-bytes 262144 --update-hz 60 --update-hz 120 \
+  --repeats 3 --diagnostics --output output/bench/load-sweep.jsonl
+```
+
+Compare goodput with echo p99, scheduler misses, local queue refusals, and
+observed outstanding bytes. More outstanding data with little extra goodput
+and higher p99 points to queueing pressure. If goodput rises with the cap, both
+metrics matter when choosing a cap. A higher update rate can expose scheduler
+misses even when the updates that are sent have low RTT. The custom diagnostic
+`offer_dgrams_per_bulk_mib` divides sender datagrams during the offer interval
+by server bulk bytes including drain. It includes control traffic and is an
+approximate packetization indicator for bulk trials.
 
 ## Run on a controlled network or the internet
 
