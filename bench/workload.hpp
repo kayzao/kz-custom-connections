@@ -19,6 +19,7 @@ struct Settings
     std::size_t flight_bytes = 256 * 1024;
     unsigned update_hz = 60;
     bool diagnostics = false;
+    Milliseconds sample_interval{0}; // Zero disables measurement history.
 };
 
 struct Diagnostics
@@ -27,6 +28,15 @@ struct Diagnostics
     std::array<double, static_cast<unsigned>(SendBlocker::Socket) + 1> blocker_ms{};
     std::size_t retained_peak_bytes = 0;
     std::size_t retained_peak_messages = 0;
+};
+
+struct IntervalSample
+{
+    double elapsed_ms;
+    double receipt_mbps; ///< Bulk receipt progress observed by the client over this interval.
+    double outstanding_kib;
+    std::optional<double> p99_rtt_ms; ///< Echoes observed in this interval, if any.
+    std::optional<PeerSendStatistics> sender; ///< Custom diagnostics at the end of the interval.
 };
 
 struct Result
@@ -46,6 +56,7 @@ struct Result
     std::uint64_t bulk_outstanding_peak_bytes = 0;
     Report delivered;
     std::vector<double> rtt_ms;
+    std::vector<IntervalSample> samples;
     std::optional<Diagnostics> diagnostics;
 };
 

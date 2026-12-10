@@ -223,7 +223,9 @@ public:
         const auto cpu_start = std::clock();
         start_ = Clock::now();
         last_sample_ = start_;
+        history_at_ = start_;
         const auto end = start_ + duration;
+        const bool record_history = phase_ == 2 && settings_.sample_interval > 0ms;
         while (Clock::now() < end)
         {
             if (settings_.workload == Workload::Baseline)
@@ -236,7 +238,11 @@ public:
             }
             sample(std::min(Clock::now(), end));
             pump(service_step);
+            if (record_history && Clock::now() >= history_at_ + settings_.sample_interval)
+                record_interval(Clock::now());
         }
+        if (record_history)
+            record_interval(Clock::now());
         sample(end);
         if (uses_updates())
             count_missed_updates(end);
@@ -270,6 +276,30 @@ private:
             diag->retained_peak_bytes = std::max(diag->retained_peak_bytes, diag->last.retained_payload_bytes);
             diag->retained_peak_messages = std::max(diag->retained_peak_messages, diag->last.retained_messages);
         }
+    }
+
+    void record_interval(Clock::time_point now)
+    {
+        const auto interval = millis(now - history_at_);
+        // Skip a short partial interval at the end. The final summary includes it.
+        if (interval < settings_.sample_interval.count())
+            return;
+        std::optional<double> p99;
+        if (history_rtts_ < result_.rtt_ms.size())
+        {
+            std::vector<double> values(result_.rtt_ms.begin() + history_rtts_, result_.rtt_ms.end());
+            const auto rank = values.size() - 1 - values.size() / 100;
+            std::nth_element(values.begin(), values.begin() + rank, values.end());
+            p99 = values[rank];
+        }
+        const auto receipt_bytes = (receipts_ - history_receipts_) * bulk_.size();
+        const auto outstanding = (result_.bulk_queued - receipts_) * bulk_.size();
+        result_.samples.push_back({millis(now - start_), receipt_bytes * 8.0 / (interval * 1000),
+                                   outstanding / 1024.0, p99, result_.diagnostics
+                                       ? std::optional{result_.diagnostics->last} : std::nullopt});
+        history_at_ = now;
+        history_receipts_ = receipts_;
+        history_rtts_ = result_.rtt_ms.size();
     }
 
     template <class Done>
@@ -441,6 +471,9 @@ private:
     Clock::time_point start_;
     Clock::time_point ping_at_;
     Clock::time_point last_sample_;
+    Clock::time_point history_at_;
+    std::uint64_t history_receipts_ = 0;
+    std::size_t history_rtts_ = 0;
     std::optional<Clock::time_point> ping_deadline_;
     std::map<std::uint64_t, Clock::time_point> updates_;
     std::uint64_t receipts_ = 0;
