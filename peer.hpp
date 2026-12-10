@@ -83,6 +83,9 @@ namespace transport
          */
         void submitted(const Outbound &outbound, Time now);
 
+        void enable_send_statistics() { send_statistics_.emplace(); }
+        PeerSendStatistics send_statistics(Time now, bool socket_blocked) const;
+
         /** Returns the next deadline that needs service. While the socket is blocked, considers timers only. */
         std::optional<Time> wakeup(Time now, bool send_blocked) const;
 
@@ -310,6 +313,7 @@ namespace transport
         std::optional<Number> latest_sequenced_;
         std::size_t queued_bytes_ = 0;
         std::size_t queued_messages_ = 0;
+        std::optional<PeerSendStatistics> send_statistics_;
         unsigned next_channel_ = 0;
 
         Credit sent_total_{};

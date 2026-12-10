@@ -35,3 +35,8 @@ if(BUILD_TESTING)
     target_link_libraries(socket_test PRIVATE udp_transport)
     add_test(NAME transport_loopback COMMAND socket_test)
 endif()
+
+option(BUILD_BENCHMARKS "Build the transport benchmark harness" OFF)
+if(BUILD_BENCHMARKS)
+    add_subdirectory(bench)
+endif()

@@ -349,12 +349,59 @@ namespace transport
         return prepare_short(now);
     }
 
+    PeerSendStatistics Peer::send_statistics(Time now, bool socket_blocked) const
+    {
+        auto stats = send_statistics_.value_or(PeerSendStatistics{});
+        stats.retained_payload_bytes = queued_bytes_;
+        stats.retained_messages = queued_messages_;
+        if (!can_send())
+            return stats;
+
+        const auto proof = (!server_ && handshake_proof_ && (phase_ == Phase::Unconfirmed || proof_due_))
+            ? proof_size : 0;
+        const auto header = short_header_size + proof;
+        const auto window = std::min(datagram_limit, recovery_.available());
+        bool eligible = false;
+        bool fits_window = false;
+        bool credit_blocked = false;
+        for (unsigned ch = 0; ch < channels; ++ch)
+        {
+            const auto channel = static_cast<Channel>(ch);
+            if (const auto frame = next_data(channel, {}, datagram_limit - header))
+            {
+                eligible = true;
+                // A smaller frame on the same channel can still fit an almost full window.
+                if (!fits_window && window > header)
+                    fits_window = header + frame_size(*frame) <= window ||
+                                  next_data(channel, {}, window - header).has_value();
+            }
+            const auto &queue = outgoing_[ch];
+            if (!reliable(channel) || queue.empty())
+                continue;
+            credit_blocked |= peer_credit_.bytes - sent_total_.bytes < queue.front().bytes.size()
+                              || peer_credit_.messages == sent_total_.messages;
+        }
+
+        // Attribute each observation to one condition. Ignore control frames and packet packing.
+        if (eligible && socket_blocked)
+            stats.blocker = SendBlocker::Socket;
+        else if (eligible && (!fits_window || !recovery_.has_room()))
+            stats.blocker = SendBlocker::CongestionWindow;
+        else if (eligible && now < recovery_.next_send())
+            stats.blocker = SendBlocker::Pacing;
+        else if (!eligible && credit_blocked)
+            stats.blocker = SendBlocker::FlowCredit;
+        return stats;
+    }
+
     /**
      * Records the submission of an outbound packet, updating the peer's state and tracking any sent data, acknowledgments, or credit. It handles retransmissions, updates sequence numbers, and manages congestion control based on the packet's contents and the current state of the peer.
      */
     void Peer::submitted(const Outbound &out, Time now)
     {
         const auto &packet = out.packet;
+        if (send_statistics_)
+            send_statistics_->udp_payload_bytes_sent += packet_size(packet);
         ++next_pn_;
         if (packet.kind != Kind::Short)
         {
@@ -390,6 +437,8 @@ namespace transport
             if (const auto *data = std::get_if<Data>(&frame))
             {
                 sent_data = true;
+                if (send_statistics_ && reliable(data->channel) && reliable_.contains({data->channel, data->sequence}))
+                    ++send_statistics_->reliable_frames_retransmitted;
                 commit_data(*data, now);
                 if (reliable(data->channel))
                     transmission.messages.push_back({data->channel, data->sequence});
@@ -397,6 +446,12 @@ namespace transport
             else if (const auto *fragment = std::get_if<Fragment>(&frame))
             {
                 sent_data = true;
+                if (send_statistics_)
+                {
+                    const auto entry = reliable_.find({fragment->channel, fragment->sequence});
+                    if (entry != reliable_.end() && fragment->index < entry->second.next_fragment)
+                        ++send_statistics_->reliable_frames_retransmitted;
+                }
                 commit_fragment(*fragment, now);
                 transmission.fragments.push_back({{fragment->channel, fragment->sequence}, fragment->index});
             }
