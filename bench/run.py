@@ -77,6 +77,8 @@ def client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes
         "small-bytes": args.small_bytes,
         "update-hz": update_hz,
     }
+    if args.sample_ms:
+        options["sample-ms"] = args.sample_ms
     if args.diagnostics and backend == "custom":
         options["diagnostics"] = 1
     if backend == "quic":
@@ -140,11 +142,14 @@ def parse():
                         help="Use an already running server for this backend")
     parser.add_argument("--sender-bind", action="append", dest="sender_binds",
                         help="Up to two client IPv4 addresses, one per competing flow")
+    parser.add_argument("--sample-ms", type=int, default=0, help="Record measurement intervals, e.g. 250 ms")
     parser.add_argument("--diagnostics", action="store_true", help="Sample custom sender diagnostics")
     parser.add_argument("--quic-cert", help="PEM certificate for a local QUIC server")
     parser.add_argument("--quic-key", help="PEM key for a local QUIC server")
     parser.add_argument("--quic-trust", help="PEM trust file for QUIC clients")
     args = parser.parse_args()
+    if args.sample_ms and not 50 <= args.sample_ms <= args.duration_ms:
+        parser.error("--sample-ms must be zero or between 50 and --duration-ms")
     args.backend = args.backend or ["custom"]
     args.workload = args.workload or list(WORKLOADS)
     args.bulk_bytes = args.bulk_bytes or [1024, 16 * 1024]

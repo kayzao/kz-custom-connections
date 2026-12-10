@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import median
 import sys
 
+from charts import HISTORY_LABELS, legacy_path, render, report_paths
+
 
 def metric_values(record):
     yield "goodput_mbps", record.get("bulk_goodput_mbps")
@@ -17,9 +19,13 @@ def metric_values(record):
     yield "drain_ms", record.get("drain_ms")
     if record.get("bulk_queued"):
         yield "bulk_outstanding_peak_kib", record["bulk_outstanding_peak_bytes"] / 1024
-    if (diag := record.get("diagnostics")) and record.get("bulk_delivered_bytes"):
-        # The sender counters cover the offer interval while delivery counts include drain.
-        if "udp_datagrams_sent" in diag:
+    if diag := record.get("diagnostics"):
+        yield "retained_peak_kib", diag["retained_peak_bytes"] / 1024
+        for metric in ("reliable_frames_retransmitted", "flow_credit_ms", "congestion_window_ms",
+                       "pacing_ms", "socket_ms"):
+            yield metric, diag.get(metric)
+        # Counters cover the offer interval while delivery counts include drain.
+        if "udp_datagrams_sent" in diag and record.get("bulk_delivered_bytes"):
             yield "offer_dgrams_per_bulk_mib", diag["udp_datagrams_sent"] * 1024**2 / record["bulk_delivered_bytes"]
     yield "p99_rtt_ms", record["rtt"]["p99_ms"]
     if record["updates_offered"]:
@@ -29,9 +35,15 @@ def metric_values(record):
         yield "update_echo_pct", 100 * record["rtt"]["samples"] / record["updates_offered"]
 
 
-def summarize(paths):
-    groups = defaultdict(list)
+GROUP_FIELDS = ("path", "workload", "transport", "version", "revision", "build_type", "send_policy",
+                "message_bytes", "small_message_bytes", "update_hz", "duration_ms", "warmup_ms",
+                "flight_bytes", "grace_ms", "client_host", "client_bind", "server_address",
+                "server_description", "diagnostics", "sample_interval_ms", "flow", "flows")
+
+
+def read_records(paths):
     failures = 0
+    records = []
     for path in paths:
         with path.open(encoding="utf-8") as source:
             for line in source:
@@ -40,57 +52,64 @@ def summarize(paths):
                 record = json.loads(line)
                 if record.get("status") == "failed":
                     failures += 1
-                    continue
-                size = record["small_message_bytes"] if record["workload"] == "baseline" else record["bulk_message_bytes"]
-                group = (record["path"], record["workload"], record["transport"],
-                         record["library_version"], record["build_revision"], record["build_type"],
-                         record.get("send_policy", "unspecified"),
-                         size, record["small_message_bytes"], record["update_hz"], record["duration_ms"],
-                         record["warmup_ms"], record["bulk_flight_limit_bytes"], record["grace_ms"],
-                         record["client_host"], record.get("client_bind"), record.get("server_address"),
-                         record.get("server_description"), bool(record.get("diagnostics")),
-                         record.get("flow", 1), record.get("flows", 1))
-                for metric, value in metric_values(record):
-                    if value is not None:
-                        groups[group + (metric,)].append(value)
-    fields = ("path", "workload", "transport", "version", "revision", "build_type", "send_policy", "message_bytes",
-              "small_message_bytes", "update_hz", "duration_ms", "warmup_ms", "flight_bytes", "grace_ms",
-              "client_host", "client_bind", "server_address", "server_description", "diagnostics",
-              "flow", "flows", "metric")
+                else:
+                    records.append(record)
     if failures:
         print(f"{failures} failed trial(s) recorded in the input", file=sys.stderr)
+    return records
+
+
+def trial_settings(record):
+    return {
+        **{key: record.get(key) for key in GROUP_FIELDS},
+        "version": record["library_version"],
+        "revision": record["build_revision"],
+        "send_policy": record.get("send_policy", "unspecified"),
+        "message_bytes": record["small_message_bytes"] if record["workload"] == "baseline"
+        else record["bulk_message_bytes"],
+        "flight_bytes": record["bulk_flight_limit_bytes"],
+        "diagnostics": bool(record.get("diagnostics")),
+        "sample_interval_ms": record.get("sample_interval_ms", 0),
+        "flow": record.get("flow", 1),
+        "flows": record.get("flows", 1),
+    }
+
+
+def summarize(records):
+    groups = defaultdict(list)
+    for record in records:
+        settings = trial_settings(record)
+        group = tuple(settings[key] for key in GROUP_FIELDS)
+        for metric, value in metric_values(record):
+            if value is not None:
+                groups[group + (metric,)].append(value)
+    fields = GROUP_FIELDS + ("metric",)
     return [dict(zip(fields, key), trials=len(values), minimum=min(values), median=median(values),
                  maximum=max(values)) for key, values in sorted(groups.items(), key=lambda item: str(item[0]))]
 
 
-def plot(rows, path, metric):
-    import matplotlib.pyplot as plt
-
-    rows = [row for row in rows if row["metric"] == metric]
-    if not rows:
-        raise ValueError(f"no rows contain metric {metric}")
-    labels = [f"{r['transport']} {r['version']} · {r['workload']} · {r['message_bytes']} B"
-              f" · cap {r['flight_bytes'] / 1024:g} KiB · {r['update_hz']} Hz"
-              f" · {r['path']} · flow {r['flow']} · {r['revision'][:8]}" for r in rows]
-    values = [r["median"] for r in rows]
-    error = [[r["median"] - r["minimum"] for r in rows], [r["maximum"] - r["median"] for r in rows]]
-    fig, ax = plt.subplots(figsize=(11, max(3, 0.45 * len(rows) + 2)), layout="constrained")
-    ax.errorbar(values, range(len(rows)), xerr=error, fmt="o", capsize=4)
-    ax.set_yticks(range(len(rows)), labels)
-    ax.set_xlabel(f"{metric} (median and full range of trials)")
-    ax.invert_yaxis()
-    fig.savefig(path, dpi=160)
-    plt.close(fig)
+def history_rows(records):
+    for record in records:
+        samples = record.get("samples", [])
+        if not samples:
+            continue
+        for metric in HISTORY_LABELS:
+            if metric in ("receipt_mbps", "outstanding_kib") and record["workload"] == "baseline":
+                continue
+            if any(point.get(metric) is not None for point in samples):
+                yield {**trial_settings(record), "metric": metric, "samples": samples}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, nargs="+")
     parser.add_argument("--csv", type=Path)
-    parser.add_argument("--plot", type=Path)
+    parser.add_argument("--plot", type=Path, help="Write one metric, with extra workload pages alongside it")
+    parser.add_argument("--plots-dir", type=Path, help="Write PNG comparisons and any recorded time series")
     parser.add_argument("--metric", default="goodput_mbps")
     args = parser.parse_args()
-    rows = summarize(args.input)
+    records = read_records(args.input)
+    rows = summarize(records)
     if not rows:
         raise SystemExit("no benchmark records to summarize")
     if args.csv:
@@ -104,7 +123,16 @@ def main():
               f"  n={r['trials']}  cap={r['flight_bytes'] / 1024:g} KiB  "
               f"rate={r['update_hz']} Hz  {r['path']}")
     if args.plot:
-        plot(rows, args.plot, args.metric)
+        selected = [row for row in rows if row["metric"] == args.metric]
+        if not selected:
+            raise ValueError(f"no rows contain metric {args.metric}")
+        render(selected, legacy_path(args.plot))
+    if args.plots_dir:
+        summary = render(rows, report_paths(args.plots_dir, "summary"))
+        history = render(list(history_rows(records)), report_paths(args.plots_dir, "time"), history=True)
+        print(f"Wrote {len(summary)} comparison and {len(history)} time-series PNGs to {args.plots_dir}")
+        if not history:
+            print("Time plots require a benchmark run with --sample-ms, for example --sample-ms 250.")
 
 
 if __name__ == "__main__":

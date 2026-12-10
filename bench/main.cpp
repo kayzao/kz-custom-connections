@@ -118,6 +118,9 @@ Options parse(int argc, char **argv)
         s.bulk_bytes = args.number("--bulk-bytes", s.bulk_bytes, header_size, max_message_size);
         s.flight_bytes = args.number("--flight-bytes", s.flight_bytes, s.bulk_bytes, 64 * 1024 * 1024);
         s.update_hz = args.number("--update-hz", s.update_hz, 1, 1000);
+        s.sample_interval = Milliseconds{args.number("--sample-ms", 0, 0, 3'600'000)};
+        if (s.sample_interval != 0ms && s.sample_interval < 50ms)
+            throw std::invalid_argument("--sample-ms must be zero or at least 50");
         s.diagnostics = args.number("--diagnostics", 0, 0, 1) == 1;
         if ((s.workload == Workload::Mixed || s.workload == Workload::Competing) && s.grace >= s.timeout)
             throw std::invalid_argument("--grace-ms must be shorter than --timeout-ms");
@@ -236,6 +239,30 @@ void print_result(const Options &o, TransportInfo info, Result &r, std::string_v
               << ",\"p50_ms\":" << percentile(r.rtt_ms, 0.50)
               << ",\"p95_ms\":" << percentile(r.rtt_ms, 0.95)
               << ",\"p99_ms\":" << percentile(r.rtt_ms, 0.99) << "}";
+    if (s.sample_interval > 0ms)
+    {
+        std::cout << ",\"sample_interval_ms\":" << s.sample_interval.count() << ",\"samples\":[";
+        bool first = true;
+        for (const auto &sample : r.samples)
+        {
+            if (!first)
+                std::cout << ',';
+            first = false;
+            std::cout << "{\"elapsed_ms\":" << sample.elapsed_ms
+                      << ",\"receipt_mbps\":" << sample.receipt_mbps
+                      << ",\"outstanding_kib\":" << sample.outstanding_kib << ",\"p99_rtt_ms\":";
+            if (sample.p99_rtt_ms)
+                std::cout << *sample.p99_rtt_ms;
+            else
+                std::cout << "null";
+            if (sample.sender)
+                std::cout << ",\"retained_kib\":" << sample.sender->retained_payload_bytes / 1024.0
+                          << ",\"datagrams_sent\":" << sample.sender->udp_datagrams_sent
+                          << ",\"retransmitted_frames\":" << sample.sender->reliable_frames_retransmitted;
+            std::cout << '}';
+        }
+        std::cout << ']';
+    }
     if (const auto &d = r.diagnostics)
     {
         const auto blocked = [&](SendBlocker reason) { return d->blocker_ms[static_cast<unsigned>(reason)]; };
@@ -263,7 +290,7 @@ int main(int argc, char **argv)
                      "  [--bind IPv4] [--local-port N] [--path LABEL] [--trial-id LABEL] [--flow N]\n"
                      "  [--workload baseline|bulk|mixed|competing] [--duration-ms N] [--warmup-ms N]\n"
                      "  [--timeout-ms N] [--grace-ms N] [--small-bytes N] [--bulk-bytes N]\n"
-                     "  [--flight-bytes N] [--update-hz N] [--diagnostics 0|1]\n"
+                     "  [--flight-bytes N] [--update-hz N] [--diagnostics 0|1] [--sample-ms N]\n"
                      "  QUIC TLS options: server --cert PEM --key PEM, client --trust PEM\n";
         return argc < 2 ? 2 : 0;
     }
