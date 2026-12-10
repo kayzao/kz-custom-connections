@@ -35,7 +35,7 @@ namespace transport
     inline constexpr std::size_t close_frame_size = frame_header_size + sizeof(std::uint16_t); // Header and reason code.
     inline constexpr std::size_t ping_frame_size = frame_header_size; // PING has an empty body.
     inline constexpr std::size_t max_ack_ranges = 32; // Largest legal range count in one ACK.
-    inline constexpr std::uint8_t wire_version = 3; // Protocol version in both long headers.
+    inline constexpr std::uint8_t wire_version = 4; // Protocol version in both long headers.
     inline constexpr Number no_connection_id = 0; // CONNECT has no remote CID yet. Allocated CIDs are nonzero.
 
     bool reliable(Channel channel);
@@ -96,26 +96,23 @@ namespace transport
         Bytes payload; ///< Nonempty application message bytes.
     };
 
-    // Fragment boundaries are fixed so per-message receive state fits in a bounded bitmap.
-    inline constexpr std::size_t fragment_bytes = 1024;
+    // Avoid creating many tiny pieces. A final piece may be shorter.
+    inline constexpr std::size_t minimum_fragment_payload = 256;
     inline constexpr std::size_t reliable_message_limit = 256 * 1024;
-    inline constexpr std::size_t max_fragments = reliable_message_limit / fragment_bytes;
-    inline constexpr auto fragment_header_size = frame_header_size + 2 * sizeof(Number) + sizeof(std::uint16_t);
-    static_assert(short_header_size + proof_size + fragment_header_size + fragment_bytes + ping_frame_size
-                  <= datagram_limit); // A full chunk still fits with proof and PTO PING.
+    inline constexpr auto fragment_header_size = frame_header_size + 3 * sizeof(Number);
+    static_assert(short_header_size + proof_size + fragment_header_size + minimum_fragment_payload + ping_frame_size
+                  <= datagram_limit); // Leave room for a useful slice with proof and PTO PING.
     inline constexpr auto fin_frame_size = frame_header_size + 2 * sizeof(Number);
 
-    constexpr std::size_t fragment_count(std::size_t size)
-    {
-        return (size + fragment_bytes - 1) / fragment_bytes;
-    }
-
+    /**
+     * Contains channel, sequence, total message length, offset, and payload for a fragment of a larger message. The total field is used to reserve credit on first arrival.
+     */
     struct Fragment
     {
         Channel channel;
         Number sequence;
         Number total; // Full message length, used to reserve credit on first arrival.
-        std::uint16_t index;
+        Number offset; // Byte position in the original message.
         Bytes payload;
     };
 

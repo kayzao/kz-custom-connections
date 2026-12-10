@@ -186,9 +186,15 @@ namespace transport
         if (entry == reliable_.end())
             return;
         auto &send = entry->second;
-        send.acked_fragments.set(id.index);
-        send.retry_fragments.reset(id.index);
-        if (send.acked_fragments.count() == fragment_count(send.bytes.size()))
+
+        // If the fragment offset is found in the send's fragments, update acknowledged bytes and remove it from fragments and retry_fragments. If all bytes are acknowledged, retire the send.
+        if (const auto slice = send.fragments.find(id.offset); slice != send.fragments.end())
+        {
+            send.acknowledged_bytes += slice->second;
+            send.fragments.erase(slice);
+            send.retry_fragments.erase(id.offset);
+        }
+        if (send.acknowledged_bytes == send.bytes.size())
             retire_send(id.message);
     }
 
@@ -410,11 +416,31 @@ namespace transport
             admission.unique.erase(id);
         }
         auto &assembly = entry->second;
-        if (assembly.received.test(fragment.index))
-            return;
-        inbox_.write_reliable(assembly.slot, fragment.index * fragment_bytes, fragment.payload);
-        assembly.received.set(fragment.index);
-        if (assembly.received.count() == fragment_count(assembly.total))
+        auto begin = fragment.offset;
+        auto end = begin + static_cast<Number>(fragment.payload.size());
+        auto item = assembly.received.lower_bound(begin);
+        if (item != assembly.received.begin() && std::prev(item)->second >= begin)
+            --item;
+
+        // Copy only new bytes so retransmissions cannot overwrite previously accepted data.
+        auto cursor = begin;
+        const auto write = [&](Number first, Number last)
+        {
+            if (first < last)
+                inbox_.write_reliable(assembly.slot, first,
+                    std::span{fragment.payload}.subspan(first - fragment.offset, last - first));
+        };
+        while (item != assembly.received.end() && item->first <= end)
+        {
+            write(cursor, item->first);
+            cursor = std::max(cursor, item->second);
+            begin = std::min(begin, item->first);
+            end = std::max(end, item->second);
+            item = assembly.received.erase(item);
+        }
+        write(cursor, end);
+        assembly.received.emplace_hint(item, begin, end);
+        if (begin == 0 && end == assembly.total)
         {
             const auto slot = assembly.slot;
             assemblies_.erase(entry);

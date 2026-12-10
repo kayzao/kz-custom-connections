@@ -88,6 +88,7 @@ enum class SendBlocker { None, FlowCredit, CongestionWindow, Pacing, Socket };
 
 struct PeerSendStatistics
 {
+    std::uint64_t udp_datagrams_sent = 0; ///< Successful UDP submissions, including control-only packets.
     std::uint64_t udp_payload_bytes_sent = 0; /// Protocol bytes accepted by the socket, excluding IP and UDP headers.
     std::uint64_t reliable_frames_retransmitted = 0; /// Repeated DATA and FRAGMENT transmissions, including probes.
     std::size_t retained_payload_bytes = 0; /// Queued payloads plus reliable payloads retained through ACK.
