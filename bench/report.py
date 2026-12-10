@@ -10,6 +10,7 @@ from statistics import median
 import sys
 
 from charts import HISTORY_LABELS, legacy_path, render, report_paths
+from overview import CASE, VARIANT, render_overview
 
 
 def metric_values(record):
@@ -100,12 +101,26 @@ def history_rows(records):
                 yield {**trial_settings(record), "metric": metric, "samples": samples}
 
 
+def overview_rows(records):
+    for index, record in enumerate(records):
+        settings = trial_settings(record)
+        yield {
+            **settings,
+            "case": tuple(settings[key] for key in CASE),
+            "variant": tuple(settings[key] for key in VARIANT),
+            "trial_key": (record.get("run_id"), record.get("trial_id") or index),
+            "metrics": dict(metric_values(record)),
+            "samples": record.get("samples", []),
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, nargs="+")
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--plot", type=Path, help="Write one metric, with extra workload pages alongside it")
-    parser.add_argument("--plots-dir", type=Path, help="Write PNG comparisons and any recorded time series")
+    parser.add_argument("--plots-dir", type=Path, help="Write a compact set of overview PNGs")
+    parser.add_argument("--detail-plots-dir", type=Path, help="Write every metric and workload panel")
     parser.add_argument("--metric", default="goodput_mbps")
     args = parser.parse_args()
     records = read_records(args.input)
@@ -128,11 +143,15 @@ def main():
             raise ValueError(f"no rows contain metric {args.metric}")
         render(selected, legacy_path(args.plot))
     if args.plots_dir:
-        summary = render(rows, report_paths(args.plots_dir, "summary"))
-        history = render(list(history_rows(records)), report_paths(args.plots_dir, "time"), history=True)
-        print(f"Wrote {len(summary)} comparison and {len(history)} time-series PNGs to {args.plots_dir}")
-        if not history:
-            print("Time plots require a benchmark run with --sample-ms, for example --sample-ms 250.")
+        files, history_count = render_overview(list(overview_rows(records)), args.plots_dir)
+        print(f"Wrote {len(files)} overview PNGs to {args.plots_dir}")
+        if not history_count:
+            print("Throughput timelines require at least one second of bulk samples. "
+                  "Run with --sample-ms 250.")
+    if args.detail_plots_dir:
+        summary = render(rows, report_paths(args.detail_plots_dir, "summary"))
+        history = render(list(history_rows(records)), report_paths(args.detail_plots_dir, "time"), history=True)
+        print(f"Wrote {len(summary)} comparison and {len(history)} time-series PNGs to {args.detail_plots_dir}")
 
 
 if __name__ == "__main__":

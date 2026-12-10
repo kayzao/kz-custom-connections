@@ -107,7 +107,7 @@ python3 bench/run.py --binary build/bench-all/bench/transport_bench \
 python3 bench/run.py --binary build/bench-all/bench/transport_bench \
   --workload competing --bulk-bytes 1024 \
   --flight-bytes 65536 --flight-bytes 262144 \
-  --update-hz 60 --update-hz 120 --repeats 3 --diagnostics \
+  --update-hz 60 --update-hz 120 --repeats 3 --diagnostics --plots-dir\
   --output output/bench/competing-load.jsonl
 python3 bench/report.py output/bench/competing-load.jsonl \
   --csv output/bench/competing-load.csv
@@ -122,8 +122,8 @@ python3 bench/run.py --binary build/bench-all/bench/transport_bench \
   --output output/bench/all-protocols.jsonl --repeats 3 --sample-ms 250 --diagnostics
 ```
 
-The runner appends JSONL records. Generate separate PNGs for goodput, latency,
-delivery, CPU time, and other available metrics with Matplotlib installed in
+The runner appends JSONL records. Generate a compact PNG overview for goodput, latency,
+delivery, and CPU time with Matplotlib installed in
 your Python environment.
 
 ```sh
@@ -132,7 +132,8 @@ python3 bench/report.py output/bench/all-protocols.jsonl \
 ```
 
 Pass multiple JSONL paths to compare saved runs. Add `--sample-ms 250` to
-`bench/run.py` to record time series in a new run. Add `--diagnostics` for
+`bench/run.py` to record samples for the median throughput-per-second chart. Add `--diagnostics` for
 custom sender plots such as queue retention, datagrams, retransmissions, and
-time spent waiting on flow credit, congestion, pacing, or the socket. See the
+time spent waiting on flow credit, congestion, pacing, or the socket. Use
+`--detail-plots-dir DIR` for the full chart set. See the
 [benchmark runbook](docs/benchmark_plan.md#generate-png-reports) for details.
