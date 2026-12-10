@@ -38,3 +38,10 @@ Keep calling `service_for()` to drive I/O and timers. Taking a reliable
 Reliable messages may be up to 256 KiB, subject to the remote peer's initial
 byte credit. Unreliable messages still need to fit one datagram. The maximum
 UDP payload remains 1,200 bytes.
+
+## Benchmarks
+
+Build and run the optional `transport_bench` harness using the
+[benchmark runbook](docs/benchmark_plan.md). It covers loopback, controlled
+links, and remote hosts with custom, ENet, GameNetworkingSockets, and QUIC
+adapters.
