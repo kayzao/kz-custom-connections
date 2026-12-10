@@ -129,24 +129,29 @@ python3 bench/report.py output/bench/comparison.jsonl \
   --plots-dir output/bench/comparison-png
 ```
 
-Each summary page shows up to six workload and flow panels with a shared scale
-per metric and run configuration. Dots show trial medians and whiskers show the
-full range. A median of trial p99s differs from a p99 over all echoes.
-`--plot FILE --metric METRIC` still selects one metric and adds numbered
-sibling files when it needs more pages.
+The overview writes up to six images per run configuration: goodput, p99
+echo RTT, update delivery, client CPU and connection setup, throughput over
+time, and an optional sender diagnostics overview. Sweep plots show all
+available message sizes at the smallest and largest caps. Solid and dashed
+lines distinguish the lowest and highest update rates. When a sweep has
+several update sizes, the overview uses the smallest. Competing flows are
+averaged within each trial before the median is taken across trials.
 
-For time plots, run the benchmark with `--sample-ms 250`. Each line represents
-one trial and the x-axis starts at the measured phase. Bulk receipt rate uses
-cumulative application receipts **as observed by the client**. It includes
-receipt feedback delays, so short intervals can look bursty. Echo p99 uses the
-echoes observed within the interval. Empty intervals have no RTT point.
-Older JSONL files still produce comparison PNGs.
+For throughput over time, run the benchmark with `--sample-ms 250`. The chart
+chooses one setting per workload shared by the most backends. It then favors
+the largest backlog cap and bulk message size and the lowest update rate.
+Each point represents the median across trials for a complete one-second bin.
+A sample that overlaps two bins contributes in proportion to the time it
+overlaps each bin. The rate comes from application receipts observed by the
+client, so it estimates delivery over time and includes receipt feedback
+delay. The final goodput summary uses the server's measured delivery span.
 
-With `--diagnostics`, the custom adapter adds summary charts for peak retained
-bytes, retransmissions, datagram overhead, and sampled send blockers. With
-both options enabled, it also records retained bytes and cumulative datagrams
-and retransmissions over time. Summary goodput uses the server's measured
-delivery span and remains the metric for comparing trial totals.
+`--detail-plots-dir DIR` writes the full set of per-metric and per-workload
+figures. `--plot FILE --metric METRIC` selects one metric and adds numbered
+sibling files when it needs more pages. Runs without interval samples can
+still produce summary PNGs. With `--diagnostics`, the detailed report also
+includes more custom sender charts for queues, retransmissions, datagrams,
+and sampled send blockers.
 
 ## Sweep offered load and packet sizes
 
