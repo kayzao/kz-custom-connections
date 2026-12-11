@@ -44,6 +44,7 @@ struct TransportInfo
     const char *batching;
     bool encrypted;
     const char *send_policy = "library defaults";
+    Delivery update_delivery = Delivery::UnreliableUnordered;
 };
 
 struct TlsFiles
@@ -59,6 +60,7 @@ class Transport
 public:
     virtual ~Transport() = default;
     virtual TransportInfo info() const = 0;
+    virtual std::optional<std::uint16_t> bound_port() const { return std::nullopt; }
     virtual void connect(const Address &remote) = 0;
     virtual std::optional<Event> poll(Milliseconds wait) = 0;
     // True means accepted locally. The workload measures delivery separately.
@@ -71,6 +73,7 @@ public:
 std::unique_ptr<Transport> make_transport(std::string_view backend, const Address &local, bool server,
                                           const TlsFiles &tls);
 std::unique_ptr<Transport> make_custom(const Address &local, bool server);
+std::unique_ptr<Transport> make_tcp(const Address &local, bool server);
 std::unique_ptr<Transport> make_enet(const Address &local, bool server);
 std::unique_ptr<Transport> make_gns(const Address &local, bool server);
 std::unique_ptr<Transport> make_quic(const Address &local, bool server, const TlsFiles &tls);

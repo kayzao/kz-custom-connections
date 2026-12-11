@@ -34,7 +34,7 @@ HISTORY_LABELS = {
 
 CONTEXT = ("path", "client_host", "client_bind", "server_address", "server_description",
            "build_type", "duration_ms", "warmup_ms", "grace_ms", "sample_interval_ms")
-COLORS = {"custom": "#1565A5", "enet": "#AB4700", "gns": "#16755A", "quic": "#7852A3"}
+COLORS = {"custom": "#1565A5", "tcp": "#A53562", "enet": "#AB4700", "gns": "#16755A", "quic": "#7852A3"}
 PANELS_PER_PAGE = 6
 
 
@@ -65,6 +65,8 @@ def backend_label(row, versions):
             name += f"\n{row['send_policy']}"
     if row["diagnostics"]:
         name += " (diag)"
+    if row["update_delivery"] == "reliable_ordered" and row["workload"] in ("mixed", "competing"):
+        name += " (ordered updates)"
     return name
 
 

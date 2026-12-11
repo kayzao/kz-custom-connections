@@ -6,13 +6,13 @@ from statistics import mean, median
 from charts import COLORS, CONTEXT, group_items
 
 WORKLOADS = ("baseline", "bulk", "mixed", "competing")
-VARIANT = ("transport", "version", "revision", "send_policy", "diagnostics")
+VARIANT = ("transport", "version", "revision", "send_policy", "diagnostics", "update_delivery")
 CASE = ("workload", "flight_bytes", "update_hz", "small_message_bytes", "message_bytes", "flows")
 STYLES = ("-", "--", ":", "-.")
 
 
 def variant_label(variant, variants):
-    transport, version, revision, policy, diagnostics = variant
+    transport, version, revision, policy, diagnostics, update_delivery = variant
     peers = [item for item in variants if item[0] == transport]
     label = transport
     if len({item[1:4] for item in peers}) > 1:
@@ -21,6 +21,8 @@ def variant_label(variant, variants):
             label += f" {policy}"
     if diagnostics:
         label += " (diag)"
+    if update_delivery == "reliable_ordered":
+        label += " (ordered updates)"
     return label
 
 

@@ -38,15 +38,20 @@ def server(args, backend):
         yield args.remote[backend]
         return
 
-    port = free_port()
+    port = 0 if backend == "tcp" else free_port()
     command = [str(args.binary), "server", "--backend", backend, "--port", str(port)]
     if backend == "quic":
         command.extend(("--cert", args.quic_cert, "--key", args.quic_key))
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
         try:
             readable, _, _ = select.select([proc.stdout], [], [], 15)
-            if not readable or not proc.stdout.readline().startswith(f"READY {backend} "):
+            ready = proc.stdout.readline().split() if readable else []
+            if len(ready) != 4 or ready[:2] != ["READY", backend]:
                 raise RuntimeError(f"{backend} server failed to start")
+            if backend == "tcp":
+                port = int(ready[3])
+                if not 1 <= port <= 65535:
+                    raise RuntimeError("TCP server did not report a bound port")
             yield "127.0.0.1", port
         finally:
             if proc.poll() is None:
@@ -124,7 +129,7 @@ def parse():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=lambda path: Path(path).resolve())
     parser.add_argument("--output", required=True, type=Path, help="Append JSONL records to this path")
-    parser.add_argument("--backend", action="append", choices=("custom", "enet", "gns", "quic"))
+    parser.add_argument("--backend", action="append", choices=("custom", "tcp", "enet", "gns", "quic"))
     parser.add_argument("--workload", action="append", choices=WORKLOADS)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--duration-ms", type=int, default=3000)

@@ -9,6 +9,8 @@ std::unique_ptr<Transport> make_transport(std::string_view backend, const Addres
 {
     if (backend == "custom")
         return make_custom(local, server);
+    if (backend == "tcp")
+        return make_tcp(local, server);
 #ifdef BENCH_HAVE_ENET
     if (backend == "enet")
         return make_enet(local, server);
