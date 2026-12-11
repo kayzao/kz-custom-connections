@@ -12,7 +12,6 @@ namespace bench
 namespace
 {
 constexpr auto reliable = Delivery::ReliableOrdered;
-constexpr auto unreliable = Delivery::UnreliableUnordered;
 constexpr auto service_step = 1ms;
 constexpr auto server_step = 2ms;
 constexpr auto receipt_interval = 5ms;
@@ -48,7 +47,7 @@ struct Session
 class Server
 {
 public:
-    explicit Server(Transport &io) : io_(io) {}
+    explicit Server(Transport &io) : io_(io), update_delivery_(io.info().update_delivery) {}
 
     void step()
     {
@@ -174,7 +173,7 @@ private:
         ++session.report.updates;
         session.report.update_bytes += event.bytes.size();
         event.bytes.front() = static_cast<std::uint8_t>(Kind::Echo);
-        if (!io_.send(event.peer, unreliable, event.bytes))
+        if (!io_.send(event.peer, update_delivery_, event.bytes))
             ++session.report.echoes_rejected;
     }
 
@@ -197,6 +196,7 @@ private:
     }
 
     Transport &io_;
+    Delivery update_delivery_;
     std::map<PeerId, Session> sessions_;
 };
 
@@ -206,6 +206,7 @@ class ClientPhase
 public:
     ClientPhase(Transport &io, PeerId peer, const Settings &settings, std::uint64_t phase)
         : io_(io), peer_(peer), settings_(settings), phase_(phase),
+          update_delivery_(io.info().update_delivery),
           ping_(make_message(Kind::Ping, phase, 0, settings.small_bytes)),
           bulk_(make_message(Kind::Bulk, phase, 0, settings.bulk_bytes)),
           update_(make_message(Kind::Update, phase, 0, settings.small_bytes)) {}
@@ -257,6 +258,10 @@ public:
         if (result_.bulk_queued != result_.delivered.bulk_count ||
             result_.bulk_queued * bulk_.size() != result_.delivered.bulk_bytes)
             throw std::runtime_error("reliable bulk deliveries did not match admitted messages and bytes");
+        if (update_delivery_ == reliable &&
+            (result_.updates_queued != result_.delivered.updates ||
+             result_.updates_queued * update_.size() != result_.delivered.update_bytes))
+            throw std::runtime_error("reliable update deliveries did not match admitted messages and bytes");
         return std::move(result_);
     }
 
@@ -371,7 +376,7 @@ private:
         result_.updates_missed += due - result_.updates_offered - 1;
         result_.updates_offered = due;
         set_sequence(update_, due - 1);
-        if (io_.send(peer_, unreliable, update_))
+        if (io_.send(peer_, update_delivery_, update_))
         {
             ++result_.updates_queued;
             updates_.emplace(due - 1, now);
@@ -464,6 +469,7 @@ private:
     PeerId peer_;
     const Settings &settings_;
     std::uint64_t phase_;
+    Delivery update_delivery_;
     Bytes ping_;
     Bytes bulk_;
     Bytes update_;

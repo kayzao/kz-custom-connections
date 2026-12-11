@@ -36,7 +36,7 @@ def metric_values(record):
         yield "update_echo_pct", 100 * record["rtt"]["samples"] / record["updates_offered"]
 
 
-GROUP_FIELDS = ("path", "workload", "transport", "version", "revision", "build_type", "send_policy",
+GROUP_FIELDS = ("path", "workload", "transport", "version", "revision", "build_type", "send_policy", "update_delivery",
                 "message_bytes", "small_message_bytes", "update_hz", "duration_ms", "warmup_ms",
                 "flight_bytes", "grace_ms", "client_host", "client_bind", "server_address",
                 "server_description", "diagnostics", "sample_interval_ms", "flow", "flows")
@@ -66,6 +66,7 @@ def trial_settings(record):
         "version": record["library_version"],
         "revision": record["build_revision"],
         "send_policy": record.get("send_policy", "unspecified"),
+        "update_delivery": record.get("update_delivery", "unreliable_unordered"),
         "message_bytes": record["small_message_bytes"] if record["workload"] == "baseline"
         else record["bulk_message_bytes"],
         "flight_bytes": record["bulk_flight_limit_bytes"],

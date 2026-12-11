@@ -14,17 +14,19 @@ record the transport revision and build type.
 | `main.cpp` | Parse settings, start the selected endpoint, and print one JSON object per completed client run. |
 | `protocol.cpp` | Encode a small benchmark envelope with a message kind, phase ID, and sequence. The same application bytes go through every adapter. |
 | `workload.cpp` | Run warmup and measurement, make send decisions on a monotonic clock, and collect receipts, RTTs, and server delivery counts. |
-| `adapters/` | Map the two benchmark delivery modes to a transport. Each adapter exposes connection events and complete messages. |
+| `adapters/` | Expose connection events and complete messages, and declare which delivery mode carries periodic updates. |
 | `run.py` and `report.py` | Launch and alternate trials, append JSON Lines, and summarize or plot their spread. Python stays outside the workload loop. |
 
-The default build needs only this repository. ENet 1.3.18 and
+The default benchmark build includes the custom and TCP adapters and needs
+only this repository. ENet 1.3.18 and
 GameNetworkingSockets 1.5.1 are opt-in source dependencies. The QUIC adapter
 uses pinned Picoquic and PicoTLS sources with OpenSSL for cryptography.
 Builds with different dependency versions belong in separate result groups.
 
-| Transport | Reliable ordered | Unreliable unordered | Other comparison details |
+| Transport | Bulk and control | Periodic updates and echoes | Other comparison details |
 |---|---|---|---|
 | Custom | `ReliableOrdered` | `UnreliableUnordered` | Plaintext direct UDP, 1,200-byte UDP payload cap, byte-offset slices of reliable messages, and multiple frames per channel per packet. |
+| TCP | One reliable ordered stream with a four-byte big-endian message length prefix | Reliable ordered on the same stream as bulk and control messages | Plaintext IPv4, `TCP_NODELAY` at both endpoints, a 1 MiB adapter send queue per peer, and OS socket buffer and congestion-control defaults. |
 | ENet | Reliable on channel 0 | Unsequenced on channel 1 | Plaintext direct UDP, native fragmentation, command batching, and unreliable throttling. |
 | GameNetworkingSockets | Reliable messages on lane 0 | Unreliable messages on lane 1 | Encrypted direct IP, two equally weighted lanes, native segmentation, and Nagle disabled. |
 | QUIC | One bidirectional QUIC stream with a four-byte message length prefix | RFC 9221 DATAGRAM frames | TLS certificate and IP verification, native QUIC packetization. |
@@ -35,7 +37,7 @@ Builds with different dependency versions belong in separate result groups.
 |---|---|---|
 | `baseline` | One small reliable request at a time. Send the next after the echo or the request deadline. | Setup time, echo RTT percentiles, misses, and client CPU. |
 | `bulk` | Continuous reliable ordered messages. Sweep sizes below and above the single-datagram limit. | Delivered bytes, receiver goodput, sender outstanding bytes, and client CPU. |
-| `mixed` | The same reliable bulk plus fixed-rate small unreliable updates with unreliable echoes. | Reliable goodput, update delivery fraction, echo RTT, and missed or rejected offers. |
+| `mixed` | The same reliable bulk plus fixed-rate small updates and their echoes, using the backend's update delivery mode. | Reliable goodput, update delivery fraction, echo RTT, and missed or rejected offers. |
 | `competing` | Two connections run the mixed workload together. The server releases each phase when both clients are ready. | Per-flow goodput and update RTT under contention. Add a shared rate limit to study a network bottleneck. |
 
 - **Warmup.** Each client establishes a connection and runs a separate warmup
@@ -56,12 +58,18 @@ Builds with different dependency versions belong in separate result groups.
   total delivered bytes, the configured offer window, and client-side drain
   time. Application byte counts include the common 17-byte benchmark
   envelope and exclude transport headers.
-- **Unreliable accounting.** Every scheduled update counts as offered.
+- **Update accounting.** Every scheduled update counts as offered.
   A missed scheduler slot and a local send refusal have separate counters.
   The server counts distinct update IDs through the grace period after the
   end marker. Echo samples are separate, so a missing return echo does not
   imply the request went undelivered. RTT percentiles include observed echoes.
   Compute update delivery as server deliveries divided by scheduled offers.
+  TCP uses the same grace period for comparison runs. Its end marker follows
+  all admitted updates on the stream, so a completed TCP trial verifies that
+  the server received each admitted update. Scheduler misses and local send
+  refusals still lower the percentage of scheduled updates delivered. On TCP
+  an update can wait behind queued bulk and retransmissions. Watch echo RTT
+  and the echo sample count alongside delivery percentage.
 - **Clocks and CPU.** RTT uses `steady_clock` on the sender. CPU is client
   process CPU over measurement and drain. A one-way delay experiment needs a
   synchronized clock with a known error bound. Record a longer run and
@@ -87,6 +95,11 @@ python3 bench/run.py --binary build/bench/bench/transport_bench \
 python3 bench/report.py output/bench/loopback.jsonl --csv output/bench/summary.csv
 ```
 
+Add `--backend custom --backend tcp` for a side-by-side comparison, or pass
+`--backend tcp` on its own. Local TCP runs let the listener select a port. To
+run against an already-started TCP server, use `--remote tcp=IP:PORT` and
+describe the path and server as in the remote example below.
+
 Add `-DBENCH_ENET=ON` or `-DBENCH_GNS=ON` at configure time to build each
 comparison. CMake fetches their release sources. GNS needs OpenSSL and a working
 Protobuf SDK with `protoc`. Point `CMAKE_PREFIX_PATH` to the dependency
@@ -108,13 +121,13 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
   -noenc -days 3 -subj /CN=transport-bench -addext subjectAltName=IP:127.0.0.1 \
   -keyout output/bench/tls/key.pem -out output/bench/tls/cert.pem
 python3 bench/run.py --binary build/bench/bench/transport_bench \
-  --backend custom --backend enet --backend gns --backend quic \
+  --backend custom --backend tcp --backend enet --backend gns --backend quic \
   --workload baseline --workload bulk --workload mixed --workload competing \
   --quic-cert output/bench/tls/cert.pem --quic-key output/bench/tls/key.pem \
   --quic-trust output/bench/tls/cert.pem --output output/bench/comparison.jsonl
 ```
 
-All four backends run all four workloads. The runner rotates backend order
+All five backends run all four workloads. The runner rotates backend order
 between repetitions. Pass `--bulk-bytes` more than once to sweep message
 sizes. Failed trials are recorded separately in JSONL and the runner returns
 a nonzero exit status after completing the matrix.
@@ -216,13 +229,14 @@ approximate packetization indicator for bulk trials.
    one-line JSON outputs. The Python runner launches both clients on the
    machine where it runs, optionally with two `--sender-bind` addresses.
 4. Capture a separate diagnostic trial when explaining a difference. Use a
-   capture filter for the selected UDP port, record whether the capture is
+   capture filter for the selected transport and port, record whether the capture is
    from the physical or tunnel interface, and associate the file with the run
    using `--artifact`. Compare isolated trials before interpreting results
    from a shared bottleneck. WAN results describe the observed path and time.
 
    ```sh
    tcpdump -i veth-bench -n -s 0 -w output/bench/custom-trial.pcap 'udp port 9500'
+   tcpdump -i veth-bench -n -s 0 -w output/bench/tcp-trial.pcap 'tcp port 9500'
    ```
 
 Start by validating the message counts and timing on loopback. Use controlled

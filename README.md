@@ -47,13 +47,13 @@ bytes.
 
 ## Benchmarks
 
-The optional benchmark compares the custom transport with ENet,
+The optional benchmark compares the custom transport with TCP, ENet,
 GameNetworkingSockets, and QUIC on shared application workloads. It supports
 `baseline`, `bulk`, `mixed`, and two-flow `competing` workloads. The benchmark
 runner and report scripts are Python 3 programs. The C++ benchmark binary runs
 the timed workload.
 
-Build the custom-only benchmark in Release mode:
+Build the custom and TCP benchmarks in Release mode:
 
 ```sh
 cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=ON
@@ -69,7 +69,11 @@ python3 bench/report.py output/bench/custom-loopback.jsonl \
   --csv output/bench/custom-summary.csv
 ```
 
-Enable comparison backends at configure time. Their source dependencies are
+Pass `--backend tcp` to run plaintext TCP, or pass `--backend custom --backend tcp`
+to compare both. TCP uses one connection per client and sends bulk data and
+small updates on the same ordered stream. The runner defaults to `custom`.
+
+Enable ENet, GameNetworkingSockets, and QUIC at configure time. Their source dependencies are
 fetched by CMake. GameNetworkingSockets needs OpenSSL and Protobuf. QUIC uses
 Picoquic and needs a PEM certificate and key for the server plus a trust file
 for the client. See [the benchmark runbook](docs/benchmark_plan.md) for full
@@ -82,15 +86,14 @@ cmake --build build/bench-all --target transport_bench -j
 ```
 
 For QUIC, pass `--quic-cert`, `--quic-key`, and `--quic-trust` to `bench/run.py`.
-Add one `--backend` per comparison, for example `--backend custom --backend enet
---backend gns --backend quic`. The runner rotates their order between repeats.
+Add one `--backend` per comparison. The runner rotates their order between repeats.
 
 Useful runner options include:
 
 - `--workload baseline|bulk|mixed|competing`, repeatable to select workloads.
 - `--bulk-bytes N`, repeatable to sweep application message sizes.
 - `--flight-bytes N`, repeatable to sweep the application bulk backlog cap.
-- `--update-hz N`, repeatable to sweep the unreliable update offer rate.
+- `--update-hz N`, repeatable to sweep the update offer rate.
 - `--duration-ms N` and `--warmup-ms N` to set measurement and warmup time.
 - `--repeats N` to set trial count. The default is three.
 - `--diagnostics` to collect extra custom-sender queue and packet counters.
@@ -115,7 +118,7 @@ python3 bench/report.py output/bench/competing-load.jsonl \
 
 ```sh
 python3 bench/run.py --binary build/bench-all/bench/transport_bench \
-  --backend custom --backend enet --backend gns --backend quic \
+  --backend custom --backend tcp --backend enet --backend gns --backend quic \
   --quic-cert output/bench/tls/cert.pem \
   --quic-key output/bench/tls/key.pem \
   --quic-trust output/bench/tls/cert.pem \

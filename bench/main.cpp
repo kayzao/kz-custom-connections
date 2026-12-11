@@ -88,7 +88,8 @@ Options parse(int argc, char **argv)
     Options options{};
     options.server = mode == "server";
     options.backend = args.take("--backend", "custom");
-    const auto port = static_cast<std::uint16_t>(args.number("--port", 9500, 1, 65535));
+    const unsigned min_port = options.server && options.backend == "tcp" ? 0 : 1;
+    const auto port = static_cast<std::uint16_t>(args.number("--port", 9500, min_port, 65535));
     options.local = {args.take("--bind", options.server ? "127.0.0.1" : "0.0.0.0"), 0};
     if (options.server)
     {
@@ -183,6 +184,8 @@ void print_result(const Options &o, TransportInfo info, Result &r, std::string_v
               << ",\"fragmentation\":" << quote(info.fragmentation)
               << ",\"batching\":" << quote(info.batching)
               << ",\"send_policy\":" << quote(info.send_policy)
+              << ",\"update_delivery\":" << quote(info.update_delivery == Delivery::ReliableOrdered ?
+                    "reliable_ordered" : "unreliable_unordered")
               << ",\"started_utc\":" << quote(started)
               << ",\"client_host\":" << quote(host.nodename)
               << ",\"client_os\":" << quote(std::string(host.sysname) + " " + host.release)
@@ -285,7 +288,8 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || std::string_view(argv[1]) == "--help")
     {
-        std::cout << "transport_bench server [--backend custom|enet|gns|quic] [--bind IPv4] [--port 9500]\n"
+        std::cout << "transport_bench server [--backend custom|tcp|enet|gns|quic] [--bind IPv4] [--port 9500]\n"
+                     "  TCP servers can use --port 0 to select an available port\n"
                      "transport_bench client [--backend NAME] [--host IPv4] [--port N]\n"
                      "  [--bind IPv4] [--local-port N] [--path LABEL] [--trial-id LABEL] [--flow N]\n"
                      "  [--workload baseline|bulk|mixed|competing] [--duration-ms N] [--warmup-ms N]\n"
@@ -301,7 +305,7 @@ int main(int argc, char **argv)
         if (options.server)
         {
             std::cout << "READY " << options.backend << ' ' << options.local.ip << ' '
-                      << options.local.port << std::endl;
+                      << io->bound_port().value_or(options.local.port) << std::endl;
             bench::run_server(*io);
         }
         else
