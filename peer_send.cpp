@@ -22,6 +22,20 @@ namespace transport
                sequence < std::uint64_t{oldest->first.sequence} + reliable_sequence_window;
     }
 
+    /**
+     * Selects one eligible DATA or FRAGMENT frame for a channel without
+     * changing peer state. It prefers required reliable retries, otherwise
+     * packetizes the channel's queued message if sequence, credit, and byte
+     * budget allow it. Large reliable messages are split into FRAGMENT frames.
+     *
+     * @param channel Channel whose work is considered.
+     * @param staged Frames already selected for this candidate packet; used to
+     *               avoid selecting the same bytes twice and to stage credit.
+     * @param budget Remaining bytes available for the frame.
+     * @param probe_retry If true, also permits retransmitting in-flight reliable
+     *                    data for a PTO probe and does not start fresh queued work.
+     * @return The next eligible frame, or no value when nothing fits or is sendable.
+     */
     std::optional<Frame> Peer::next_data(Channel channel, const StagedData &staged, std::size_t budget,
                                          bool probe_retry) const
     {
@@ -109,6 +123,18 @@ namespace transport
                         offset, Bytes(start, start + size)};
     }
 
+    /**
+     * Adds eligible data frames to a candidate packet in round-robin channel
+     * order. It reduces `budget` for each frame and stages selected messages,
+     * fragments, and new reliable credit in a local StagedData object; actual
+     * peer queues and sequence/credit counters are committed only after send.
+     * When `probe_retry` is true, adds a further pass that may retransmit
+     * outstanding reliable data so a PTO probe can carry useful recovery work.
+     *
+     * @param packet Candidate packet that receives the selected frames.
+     * @param budget Remaining encoded packet space; updated as frames are added.
+     * @param probe_retry Whether the extra PTO retransmission pass is enabled.
+     */
     void Peer::append_data(Packet &packet, std::size_t &budget, bool probe_retry) const
     {
         StagedData staged;
@@ -275,6 +301,9 @@ namespace transport
          */
         out.packet.frames.emplace_back(Ping{});
         auto budget = datagram_limit - packet_size(out.packet);
+
+        // If remaining budget, no pending CLOSE, and peer hasn't acked our credit, include a CREDIT frame to update the peer's view of our available capacity.
+        // Add credit frame, and decrease budget accordingly. Then append DATA frames and ACKs as possible within the remaining budget.
         if (budget >= credit_frame_size && !close_deadline_ && !covers(acknowledged_credit_, local_credit_))
         {
             out.packet.frames.emplace_back(local_credit_);
