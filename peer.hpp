@@ -312,7 +312,7 @@ namespace transport
 
         ReceiveHistory received_;
         Recovery recovery_;
-        std::array<std::deque<Queued>, channels> outgoing_;
+        std::array<std::deque<Queued>, channels> outgoing_; // Queued messages per channel, including reliable and unreliable.
         std::array<std::uint64_t, channels> sequence_{};
         std::map<MessageId, ReliableSend> reliable_;
         std::map<MessageId, Assembly> assemblies_; // Full storage is charged on first fragment.
@@ -323,7 +323,7 @@ namespace transport
         Inbox inbox_;
         std::optional<Number> latest_sequenced_;
         std::size_t queued_bytes_ = 0;
-        std::size_t queued_messages_ = 0;
+        std::size_t queued_messages_ = 0; // # queued messages, including those in the inbox but not yet taken by the application.
         std::optional<PeerSendStatistics> send_statistics_;
         unsigned next_channel_ = 0;
 
