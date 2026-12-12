@@ -17,6 +17,7 @@ namespace transport
     {
         // Reserve bytes, slots, and delivery positions before the handshake advertises credit.
         free_slots_.reserve(message_capacity);
+        // adds Ids in reverse order so that the first slot is allocated first
         for (std::size_t id = message_capacity; id > 0; --id)
             free_slots_.push_back(static_cast<SlotId>(id - 1));
     }

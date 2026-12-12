@@ -64,7 +64,7 @@ namespace transport
         receive_long(connect, now);
     }
 
-    /** Returns whether the peer currently accepts new application messages. */
+    /** Returns whether the peer currently accepts new application messages, based on its current phase and state. */
     bool Peer::can_send() const
     {
         return (phase_ == Phase::Established || phase_ == Phase::Unconfirmed) &&
@@ -82,6 +82,8 @@ namespace transport
             throw std::logic_error("peer cannot accept application sends");
         if (queued_messages_ >= send_message_limit || payload.size() > send_byte_limit - queued_bytes_)
             return false;
+
+        // Queue the message for later packetization. The payload is copied into the queue, and the total queued bytes and messages are updated.
         outgoing_[index(channel)].push_back({Bytes(payload.begin(), payload.end()), now});
         ++queued_messages_;
         queued_bytes_ += payload.size();
