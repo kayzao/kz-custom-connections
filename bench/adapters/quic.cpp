@@ -277,9 +277,20 @@ private:
         case picoquic_callback_stateless_reset:
         case picoquic_callback_close:
         case picoquic_callback_application_close:
-            events_.push_back({EventType::Disconnected, id, {}, "QUIC connection closed"});
+        {
+            std::string reason = kind == picoquic_callback_stateless_reset
+                ? "QUIC stateless reset" : "QUIC connection closed";
+            const auto local_error = picoquic_get_local_error(cnx);
+            const auto remote_error = picoquic_get_remote_error(cnx);
+            const auto application_error = picoquic_get_application_error(cnx);
+            if (local_error != 0 || remote_error != 0 || application_error != 0)
+                reason += " (local " + std::to_string(local_error) + ", remote " +
+                          std::to_string(remote_error) + ", application " +
+                          std::to_string(application_error) + ")";
+            events_.push_back({EventType::Disconnected, id, {}, std::move(reason)});
             peers_.erase(id);
             return 0;
+        }
         default:
             break;
         }
