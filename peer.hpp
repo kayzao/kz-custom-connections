@@ -330,7 +330,7 @@ namespace transport
         Credit sent_total_{};
         Credit peer_credit_{};
         Credit received_total_{}; // Tracks the total reliable bytes and messages received from the peer, including those still in the inbox.
-        Credit local_credit_{};
+        Credit local_credit_{}; // Tracks the total reliable bytes and messages available to the peer, including those still in the inbox.
         Credit advertised_credit_{};
         Credit acknowledged_credit_{};
         std::optional<Time> credit_deadline_;
@@ -342,8 +342,8 @@ namespace transport
         bool fin_ack_submitted_ = false;
         bool input_closed_event_ = false;
 
-        std::optional<Time> flush_deadline_;
-        std::optional<Time> close_deadline_;
+        std::optional<Time> flush_deadline_; // Deadline for the local reliable flush to complete, after which FIN can be sent.
+        std::optional<Time> close_deadline_; // Deadline for the local CLOSE to be acknowledged, or for the remote CLOSE to be received and acknowledged.
         Time close_send_at_{};
         Duration close_backoff_ = initial_retry_interval;
         std::set<Number> close_sent_;
