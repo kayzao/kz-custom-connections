@@ -297,7 +297,7 @@ namespace transport
         // Used by client to include ACK for a CONNECT_ACCEPT packet, and by server to include ACK for a CONNECT packet.
         std::optional<Proof> handshake_proof_;
         bool proof_due_ = false;
-        std::set<Number> handshake_sent_;
+        std::map<Number, Time> handshake_sent_; // Keep the submission time of each handshake attempt.
         // The time at which the handshake should be completed, used to detect handshake timeouts.
         Time handshake_deadline_;
         // The time at which the next handshake packet should be sent, used for retransmissions and backoff.

@@ -72,6 +72,8 @@ namespace transport
     class Recovery
     {
     public:
+        /** Sets a provisional RTT until the first regular packet sample. */
+        void seed_initial_rtt(Duration elapsed);
         void on_sent(Transmission transmission, bool probe);
         void on_ack_only_sent(Number pn);
         std::vector<Transmission> on_ack(std::span<const Ack> acks, Time now);

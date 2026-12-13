@@ -12,7 +12,6 @@ namespace transport
         constexpr std::size_t immediate_ack_packet_count = 2; // ACK every second regular ACK-eliciting packet.
         constexpr auto granularity = 1ms; // Minimum time-threshold delay and PTO variance term.
         constexpr Duration minimum_clock_interval{1}; // Keep measured RTT and pacing intervals positive.
-        constexpr auto maximum_delay_field = std::numeric_limits<std::uint16_t>::max(); // A saturated delay cannot yield an RTT sample.
         constexpr auto rtt_weight_divisor = 8; // A new sample contributes 1/8 of smoothed RTT.
         constexpr auto variance_weight_divisor = 4; // A new deviation contributes 1/4 of RTT variance.
         constexpr auto time_threshold_numerator = 9; // Numerator of the 9/8 RTT multiplier for time-based loss.
@@ -28,7 +27,7 @@ namespace transport
         std::uint16_t delay_field(Time arrival, Time now)
         {
             const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(now - arrival).count();
-            return static_cast<std::uint16_t>(std::clamp<std::int64_t>(delay, 0, maximum_delay_field));
+            return static_cast<std::uint16_t>(std::clamp<std::int64_t>(delay, 0, Ack::saturated_delay_us));
         }
     } // namespace
 
@@ -164,6 +163,15 @@ namespace transport
     /** Returns remaining congestion-window bytes available for a new transmission. */
     std::size_t Recovery::available() const { return cwnd_ > in_flight_ ? cwnd_ - in_flight_ : 0; }
 
+    void Recovery::seed_initial_rtt(Duration elapsed)
+    {
+        if (first_sample_ || elapsed <= Duration::zero())
+            return;
+        // The first regular sample still initializes minimum RTT and the smoothed estimator.
+        latest_rtt_ = srtt_ = elapsed;
+        rttvar_ = srtt_ / initial_rtt_variance_divisor;
+    }
+
     /** Adds a successfully sent ACK-eliciting packet to the flight ledger and advances pacing/PTO state. */
     void Recovery::on_sent(Transmission packet, bool probe)
     {
@@ -286,7 +294,7 @@ namespace transport
             const auto &latest = newly_acked.back();
             for (const auto &ack : acks)
             {
-                if (ack.ranges.front().last == latest.number && ack.delay_us != maximum_delay_field)
+                if (ack.ranges.front().last == latest.number && ack.delay_us != Ack::saturated_delay_us)
                 {
                     sample_rtt(now, latest, ack.delay_us);
                     break;
