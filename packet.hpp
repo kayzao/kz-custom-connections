@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <variant>
@@ -67,6 +68,7 @@ namespace transport
     /** ACK frame containing the receiver delay and descending inclusive ranges of received packet numbers. */
     struct Ack
     {
+        static constexpr auto saturated_delay_us = std::numeric_limits<std::uint16_t>::max();
         std::uint16_t delay_us; ///< Time from packet arrival to ACK construction, in microseconds.
         std::vector<Range> ranges; ///< Received PN ranges, highest range first.
         bool covers(Number pn) const;

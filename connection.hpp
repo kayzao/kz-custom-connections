@@ -113,7 +113,7 @@ public:
     Endpoint &operator=(const Endpoint &) = delete;
 
     Ipv4Address local_address() const;
-    // Starts a handshake. PeerConnected or PeerDisconnected reports its result.
+    // Intializes a peer with the given Ipv4 (does not send message, use `service_for`).
     PeerHandle connect(Ipv4Address destination);
     // Returns false on send-queue backpressure. A true result means queued locally.
     bool send_message(PeerHandle peer, Channel channel, std::span<const std::uint8_t> payload);

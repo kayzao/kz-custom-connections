@@ -261,7 +261,7 @@ namespace transport
     }
 
     /**
-     * Builds handshake packets for client or server.
+     * Builds handshake packets for client or server, returning nullopt if handshake isn't valid right now.
      */
     std::optional<Outbound> Peer::prepare_long(Time now) const
     {
@@ -478,7 +478,7 @@ namespace transport
         {
             // If the packet is a handshake packet, record it for future ACK validation and retransmission handling.
             if (phase_ == Phase::Connecting || phase_ == Phase::Unconfirmed || phase_ == Phase::Accepting)
-                handshake_sent_.insert(packet.number);
+                handshake_sent_.emplace(packet.number, now);
             handshake_send_at_ = now + handshake_backoff_;
             handshake_backoff_ = std::min(handshake_backoff_ * retry_backoff_factor, Duration{maximum_retry_interval});
             if (packet.kind == Kind::Accept)

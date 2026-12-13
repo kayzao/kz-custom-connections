@@ -1,6 +1,7 @@
 #include "peer.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <utility>
 
 namespace transport
@@ -8,15 +9,17 @@ namespace transport
     namespace
     {
         /**
-         * Returns true if any of the given ACKs cover any of the given packet numbers, meaning that the peer has acknowledged at least one of the specified packets. Determines if a handshake or close acknowledgment has been received.
+         * Returns true if any of the given ACKs cover any of the given packet numbers, meaning that the peer has acknowledged at least one of the specified packets. 
+         * Template so that it can be used with just Number or with additioanl data types
          */
-        bool intersects(std::span<const Ack> acks, const std::set<Number> &numbers)
+        template<class Packets, class PacketNumber = std::identity>
+        bool intersects(std::span<const Ack> acks, const Packets &numbers, PacketNumber packet_number = {})
         {
             for (const auto &ack : acks)
                 for (const auto range : ack.ranges)
                 {
                     const auto first = numbers.lower_bound(range.first);
-                    if (first != numbers.end() && *first <= range.last)
+                    if (first != numbers.end() && packet_number(*first) <= range.last)
                         return true;
                 }
             return false;
@@ -27,7 +30,10 @@ namespace transport
     /**
      * Checks if peer's handshake packet is ACK'd, determining a successful handshake completion.
      */
-    bool Peer::handshake_ack(std::span<const Ack> acks) const { return intersects(acks, handshake_sent_); }
+    bool Peer::handshake_ack(std::span<const Ack> acks) const
+    {
+        return intersects(acks, handshake_sent_, [](const auto &entry) { return entry.first; });
+    }
 
     /**
      * Processes a received packet for the peer, updating its state and handling any necessary acknowledgments or failures. It checks for handshake timeouts, idle timeouts, and processes both short and long packets based on their kind.
@@ -79,6 +85,14 @@ namespace transport
         {
             if (!handshake_ack(std::span{&ack, 1}))
                 return;
+            // A saturated delay can indicate a retransmitted ACCEPT after a long server wait.
+            if (ack.delay_us != Ack::saturated_delay_us)
+            {
+                // The delay applies to the largest ACKed PN, which must be a submitted CONNECT.
+                const auto sent = handshake_sent_.find(ack.ranges.front().last);
+                if (sent != handshake_sent_.end())
+                    recovery_.seed_initial_rtt(now - sent->second);
+            }
             remote_id_ = packet.source;
             establish(packet.parameters, now);
             phase_ = Phase::Unconfirmed;

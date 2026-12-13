@@ -261,8 +261,8 @@ Each peer has one **NewReno-style** controller for its outbound direction, share
 
 | Mechanism | Current implementation |
 |---|---|
-| Starting point | Initial congestion window is 10 × 1,200 = 12,000 bytes. Before a sample, RTT is 333 ms and variation starts at half that. |
-| RTT update | A suitable ACK of the latest newly acknowledged tracked transmission supplies a sample. The sampler caps reported ACK delay compensation at 5 ms and preserves the minimum observed RTT. Later samples use 1/8 weight for smoothed RTT and 1/4 for variation. |
+| Starting point | Initial congestion window is 10 × 1,200 = 12,000 bytes. RTT defaults to 333 ms and variation starts at half that. The client can seed pacing and recovery timers with the elapsed time from a submitted CONNECT to the first valid ACCEPT that acknowledges it. A saturated ACK delay leaves the fallback in place. |
+| RTT update | The first suitable ACK of a tracked transmission replaces the handshake seed and initializes the minimum RTT. The sampler caps reported ACK delay compensation at 5 ms and preserves the minimum observed RTT. Later samples use 1/8 weight for smoothed RTT and 1/4 for variation. |
 | Normal send gate | Packet fits in `max(cwnd − in_flight, 0)` and the 1,200-byte cap, pacing permits a send, and the ledger has fewer than 4,096 active entries. |
 | Pacing | A submission schedules the next send roughly `smoothed_RTT × packet_bytes / cwnd` later, with a minimum clock tick. Idle time does not accrue a send burst. |
 | Growth | Slow start increases the window by newly ACKed in-flight bytes. Congestion avoidance accumulates approximately `1,200 × acked_bytes / cwnd`, roughly one datagram of growth per window acknowledged. |
