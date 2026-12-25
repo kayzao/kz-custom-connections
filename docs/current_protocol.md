@@ -191,7 +191,7 @@ send_message(peer, channel, payload)
        | hard failure: report disconnection
 ```
 
-`send_message()` copies the payload into the channel's FIFO. The peer may hold up to 512 KiB of payload and 8,192 messages across unsent work and retained reliable sends. A full local queue yields `false`. This is local admission, separate from permission to put a message on the wire. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
+`send_message()` copies the payload into the channel's FIFO. Each peer can hold up to 516 KiB of outbound payload and 8,256 messages. The two reliable channels share a 512 KiB and 8,192-message limit that includes payloads retained for retransmission. This leaves 4 KiB and 64 slots for the two unreliable channels when reliable traffic reaches its limits. Unreliable traffic can use capacity beyond that reserve when available, up to 512 KiB and 8,192 messages. A full local queue yields `false`. Wire submission also depends on packet space, congestion, pacing, and any required receiver credit. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
 
 The scheduler rotates among peers and among channel starting positions. It gives each channel a turn per pass and repeats while a pass adds a frame. Within each channel it considers eligible retransmissions before new data. It can fill leftover space with a slice of the next reliable message. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
 

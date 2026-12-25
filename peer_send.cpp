@@ -222,8 +222,7 @@ namespace transport
         }
         if (numbered(data.channel))
             ++sequence_[index(data.channel)];
-        queued_bytes_ -= data.payload.size();
-        --queued_messages_;
+        unreliable_send_usage_.release(data.payload.size());
         outgoing_[index(data.channel)].pop_front();
     }
 
@@ -369,7 +368,7 @@ namespace transport
         {
             append_proof(out, now);
             auto budget = limit - packet_size(out.packet);
-            if (credit_deadline_ && (now >= *credit_deadline_ || queued_messages_ != 0) && budget >= credit_frame_size)
+            if (credit_deadline_ && (now >= *credit_deadline_ || total_send_usage().messages != 0) && budget >= credit_frame_size)
             {
                 out.packet.frames.emplace_back(local_credit_);
                 budget -= credit_frame_size;
@@ -420,8 +419,9 @@ namespace transport
     PeerSendStatistics Peer::send_statistics(Time now, bool socket_blocked) const
     {
         auto stats = send_statistics_.value_or(PeerSendStatistics{});
-        stats.retained_payload_bytes = queued_bytes_;
-        stats.retained_messages = queued_messages_;
+        const auto usage = total_send_usage();
+        stats.retained_payload_bytes = usage.bytes;
+        stats.retained_messages = usage.messages;
         if (!can_send())
             return stats;
 
