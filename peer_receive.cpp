@@ -189,6 +189,8 @@ namespace transport
         const auto entry = reliable_.find(id);
         if (entry == reliable_.end())
             return;
+        if (entry->second.retry)
+            reliable_pending_bytes_ -= entry->second.bytes.size();
         reliable_send_usage_.release(entry->second.bytes.size());
         reliable_.erase(entry);
     }
@@ -204,8 +206,9 @@ namespace transport
         if (const auto slice = send.fragments.find(id.offset); slice != send.fragments.end())
         {
             send.acknowledged_bytes += slice->second;
+            if (send.retry_fragments.erase(id.offset))
+                reliable_pending_bytes_ -= slice->second;
             send.fragments.erase(slice);
-            send.retry_fragments.erase(id.offset);
         }
         if (send.acknowledged_bytes == send.bytes.size())
             retire_send(id.message);

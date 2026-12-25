@@ -15,7 +15,9 @@ namespace transport
         constexpr auto flush_timeout = 30s;                 // Time allowed to finish queued reliable work before sending CLOSE.
         constexpr auto close_timeout = 10s;                 // Time allowed for a local CLOSE to be acknowledged.
         constexpr auto drain_timeout = 10s;                 // Keep a closed peer available to ACK the other side's CLOSE retries.
-        constexpr std::size_t send_byte_limit = 512 * 1024; // Payload limit for either class on its own.
+        constexpr std::size_t reliable_pending_byte_limit = 512 * 1024; // Admission limit for fresh reliable work.
+        constexpr std::size_t reliable_retained_byte_limit = 1024 * 1024; // Includes full buffers held for retransmission.
+        constexpr std::size_t unreliable_send_byte_limit = 512 * 1024;
         constexpr std::size_t send_message_limit = 8192;    // Bound per-message metadata even for tiny payloads.
         constexpr std::size_t unreliable_byte_reserve = 4 * 1024;
         constexpr std::size_t unreliable_message_reserve = 64;
@@ -82,14 +84,22 @@ namespace transport
             throw std::length_error("invalid channel or application message size");
         if (!can_send())
             throw std::logic_error("peer cannot accept application sends");
-        auto &usage = reliable(channel) ? reliable_send_usage_ : unreliable_send_usage_;
-        if (!usage.has_room(payload.size(), send_byte_limit, send_message_limit) ||
-            !total_send_usage().has_room(payload.size(), send_byte_limit + unreliable_byte_reserve,
+        const bool is_reliable = reliable(channel);
+        if (is_reliable && (reliable_pending_bytes_ >= reliable_pending_byte_limit ||
+                            payload.size() > reliable_pending_byte_limit - reliable_pending_bytes_))
+            return false;
+
+        auto &usage = is_reliable ? reliable_send_usage_ : unreliable_send_usage_;
+        const auto byte_limit = is_reliable ? reliable_retained_byte_limit : unreliable_send_byte_limit;
+        if (!usage.has_room(payload.size(), byte_limit, send_message_limit) ||
+            !total_send_usage().has_room(payload.size(), reliable_retained_byte_limit + unreliable_byte_reserve,
                                         send_message_limit + unreliable_message_reserve))
             return false;
 
         outgoing_[index(channel)].push_back({Bytes(payload.begin(), payload.end()), now});
         usage.add(payload.size());
+        if (is_reliable)
+            reliable_pending_bytes_ += payload.size();
         return true;
     }
 
@@ -123,14 +133,21 @@ namespace transport
             for (const auto id : packet.messages)
             {
                 const auto pending = reliable_.find(id);
-                if (pending != reliable_.end())
+                if (pending != reliable_.end() && !pending->second.retry)
+                {
                     pending->second.retry = true;
+                    reliable_pending_bytes_ += pending->second.bytes.size();
+                }
             }
             for (const auto &id : packet.fragments)
             {
                 const auto entry = reliable_.find(id.message);
-                if (entry != reliable_.end() && entry->second.fragments.contains(id.offset))
-                    entry->second.retry_fragments.insert(id.offset);
+                if (entry == reliable_.end())
+                    continue;
+                auto &send = entry->second;
+                const auto slice = send.fragments.find(id.offset);
+                if (slice != send.fragments.end() && send.retry_fragments.insert(id.offset).second)
+                    reliable_pending_bytes_ += slice->second;
             }
             if (packet.credit && !covers(acknowledged_credit_, *packet.credit))
                 schedule_credit(now);
@@ -219,6 +236,7 @@ namespace transport
             queue.clear();
         reliable_.clear();
         reliable_send_usage_ = {};
+        reliable_pending_bytes_ = 0;
         unreliable_send_usage_ = {};
         recovery_ = Recovery{};
         received_ = ReceiveHistory{};
