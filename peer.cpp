@@ -15,8 +15,10 @@ namespace transport
         constexpr auto flush_timeout = 30s;                 // Time allowed to finish queued reliable work before sending CLOSE.
         constexpr auto close_timeout = 10s;                 // Time allowed for a local CLOSE to be acknowledged.
         constexpr auto drain_timeout = 10s;                 // Keep a closed peer available to ACK the other side's CLOSE retries.
-        constexpr std::size_t send_byte_limit = 512 * 1024; // Payload bytes held in queues and reliable retry storage.
+        constexpr std::size_t send_byte_limit = 512 * 1024; // Payload limit for either class on its own.
         constexpr std::size_t send_message_limit = 8192;    // Bound per-message metadata even for tiny payloads.
+        constexpr std::size_t unreliable_byte_reserve = 4 * 1024;
+        constexpr std::size_t unreliable_message_reserve = 64;
         constexpr std::uint64_t closing_reserve = 1024;     // Stop normal work before these final PNs are needed for closing.
 
         Credit initial_credit(const Parameters &p) { return {p.byte_credit, p.message_credit}; }
@@ -80,13 +82,14 @@ namespace transport
             throw std::length_error("invalid channel or application message size");
         if (!can_send())
             throw std::logic_error("peer cannot accept application sends");
-        if (queued_messages_ >= send_message_limit || payload.size() > send_byte_limit - queued_bytes_)
+        auto &usage = reliable(channel) ? reliable_send_usage_ : unreliable_send_usage_;
+        if (!usage.has_room(payload.size(), send_byte_limit, send_message_limit) ||
+            !total_send_usage().has_room(payload.size(), send_byte_limit + unreliable_byte_reserve,
+                                        send_message_limit + unreliable_message_reserve))
             return false;
 
-        // Queue the message for later packetization. The payload is copied into the queue, and the total queued bytes and messages are updated.
         outgoing_[index(channel)].push_back({Bytes(payload.begin(), payload.end()), now});
-        ++queued_messages_;
-        queued_bytes_ += payload.size();
+        usage.add(payload.size());
         return true;
     }
 
@@ -157,12 +160,8 @@ namespace transport
         flush_deadline_ = now + flush_timeout;
         // Unreliable messages that were never submitted do not delay graceful shutdown.
         for (unsigned ch = reliable_channels; ch < channels; ++ch)
-        {
-            for (const auto &item : outgoing_[ch])
-                queued_bytes_ -= item.bytes.size();
-            queued_messages_ -= outgoing_[ch].size();
             outgoing_[ch].clear();
-        }
+        unreliable_send_usage_ = {};
     }
 
     void Peer::start_close(Time now)
@@ -219,8 +218,8 @@ namespace transport
         for (auto &queue : outgoing_)
             queue.clear();
         reliable_.clear();
-        queued_bytes_ = 0;
-        queued_messages_ = 0;
+        reliable_send_usage_ = {};
+        unreliable_send_usage_ = {};
         recovery_ = Recovery{};
         received_ = ReceiveHistory{};
         handshake_sent_.clear();
@@ -310,8 +309,7 @@ namespace transport
                     fail(Failure::QueueTimeout, now);
                     return;
                 }
-                queued_bytes_ -= queue.front().bytes.size();
-                --queued_messages_;
+                unreliable_send_usage_.release(queue.front().bytes.size());
                 queue.pop_front();
             }
         }
@@ -326,7 +324,7 @@ namespace transport
         {
             if (!fin_send_)
                 start_close(now);
-            else if (queued_messages_ == 0)
+            else if (unreliable_send_usage_.messages == 0)
             {
                 // Queued unreliable messages get a send opportunity but require no ACK.
                 flush_deadline_.reset();

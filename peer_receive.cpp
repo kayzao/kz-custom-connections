@@ -189,8 +189,7 @@ namespace transport
         const auto entry = reliable_.find(id);
         if (entry == reliable_.end())
             return;
-        queued_bytes_ -= entry->second.bytes.size();
-        --queued_messages_;
+        reliable_send_usage_.release(entry->second.bytes.size());
         reliable_.erase(entry);
     }
 

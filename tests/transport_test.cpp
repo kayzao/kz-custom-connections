@@ -202,6 +202,54 @@ void channel_delivery()
     check(!pair.server.take_delivery(pair.now), "stale sequenced data delivered");
 }
 
+void send_budget_reserves_unreliable_capacity()
+{
+    Pair bytes_full;
+    bytes_full.establish();
+    const Bytes bulk(256 * 1024, 1);
+    const Bytes update(1024, 2);
+    check(bytes_full.client.queue(Channel::ReliableOrdered, bulk, bytes_full.now) &&
+          bytes_full.client.queue(Channel::ReliableUnordered, bulk, bytes_full.now),
+          "two maximum reliable messages did not fit");
+    for (int i = 0; i < 2; ++i)
+    {
+        check(bytes_full.client.queue(Channel::UnreliableUnordered, update, bytes_full.now) &&
+              bytes_full.client.queue(Channel::UnreliableSequenced, update, bytes_full.now),
+              "reliable traffic exhausted the unreliable byte reserve");
+    }
+    check(!bytes_full.client.queue(Channel::UnreliableUnordered, Bytes{3}, bytes_full.now),
+          "combined send byte limit did not apply");
+    bytes_full.client.disconnect(bytes_full.now);
+    const auto after_close = bytes_full.client.send_statistics(bytes_full.now, false);
+    check(after_close.retained_payload_bytes == 2 * bulk.size() && after_close.retained_messages == 2,
+          "disconnect did not release the reserved unreliable work");
+
+    Pair slots_full;
+    slots_full.establish();
+    const Bytes tiny{1};
+    for (int i = 0; i < 8192; ++i)
+        check(slots_full.client.queue(Channel::ReliableOrdered, tiny, slots_full.now),
+              "reliable message limit shrank");
+    check(!slots_full.client.queue(Channel::ReliableOrdered, tiny, slots_full.now),
+          "reliable traffic used the unreliable message reserve");
+    for (int i = 0; i < 64; ++i)
+        check(slots_full.client.queue(Channel::UnreliableUnordered, tiny, slots_full.now),
+              "reliable traffic exhausted the unreliable message reserve");
+    check(!slots_full.client.queue(Channel::UnreliableSequenced, tiny, slots_full.now),
+          "combined send message limit did not apply");
+
+    Pair unreliable_only;
+    unreliable_only.establish();
+    for (int i = 0; i < 512; ++i)
+        check(unreliable_only.client.queue(Channel::UnreliableUnordered, update, unreliable_only.now),
+              "unreliable-only burst no longer fits the existing byte limit");
+    check(!unreliable_only.client.queue(Channel::UnreliableUnordered, tiny, unreliable_only.now),
+          "unreliable traffic exceeded its own byte limit");
+    emit(unreliable_only.client, unreliable_only.now);
+    check(unreliable_only.client.queue(Channel::UnreliableUnordered, update, unreliable_only.now),
+          "socket submission did not free unreliable capacity");
+}
+
 void lost_ack_and_late_completion()
 {
     Pair pair;
@@ -549,6 +597,7 @@ int main()
         lost_opening_packets();
         full_size_probe();
         channel_delivery();
+        send_budget_reserves_unreliable_capacity();
         lost_ack_and_late_completion();
         message_credit_and_atomic_admission();
         recovery_invariants();
