@@ -347,6 +347,7 @@ namespace transport
         Inbox inbox_;
         std::optional<Number> latest_sequenced_;
         SendQueueUsage reliable_send_usage_; // Queued messages and payloads retained for retransmission.
+        std::size_t reliable_pending_bytes_ = 0; // Payload bytes waiting for first submission or a scheduled retry.
         SendQueueUsage unreliable_send_usage_; // Queued messages leave this budget on submission.
         SendQueueUsage total_send_usage() const
         {

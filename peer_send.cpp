@@ -195,11 +195,15 @@ namespace transport
         const MessageId id{fragment.channel, fragment.sequence};
         const auto entry = reliable_.find(id);
         auto &send = entry == reliable_.end() ? begin_reliable(id, now) : entry->second;
-        send.retry_fragments.erase(fragment.offset);
         if (send.next_offset == fragment.offset)
         {
             send.fragments.emplace(fragment.offset, fragment.payload.size());
             send.next_offset += static_cast<Number>(fragment.payload.size());
+            reliable_pending_bytes_ -= fragment.payload.size();
+        }
+        else if (send.retry_fragments.erase(fragment.offset))
+        {
+            reliable_pending_bytes_ -= fragment.payload.size();
         }
     }
 
@@ -212,12 +216,16 @@ namespace transport
         if (reliable(data.channel))
         {
             const auto existing = reliable_.find(id);
-            if (existing != reliable_.end())
+            if (existing == reliable_.end())
+            {
+                begin_reliable(id, now);
+                reliable_pending_bytes_ -= data.payload.size();
+            }
+            else if (existing->second.retry)
             {
                 existing->second.retry = false;
-                return;
+                reliable_pending_bytes_ -= data.payload.size();
             }
-            begin_reliable(id, now);
             return;
         }
         if (numbered(data.channel))

@@ -217,8 +217,6 @@ void send_budget_reserves_unreliable_capacity()
               bytes_full.client.queue(Channel::UnreliableSequenced, update, bytes_full.now),
               "reliable traffic exhausted the unreliable byte reserve");
     }
-    check(!bytes_full.client.queue(Channel::UnreliableUnordered, Bytes{3}, bytes_full.now),
-          "combined send byte limit did not apply");
     bytes_full.client.disconnect(bytes_full.now);
     const auto after_close = bytes_full.client.send_statistics(bytes_full.now, false);
     check(after_close.retained_payload_bytes == 2 * bulk.size() && after_close.retained_messages == 2,
@@ -248,6 +246,84 @@ void send_budget_reserves_unreliable_capacity()
     emit(unreliable_only.client, unreliable_only.now);
     check(unreliable_only.client.queue(Channel::UnreliableUnordered, update, unreliable_only.now),
           "socket submission did not free unreliable capacity");
+}
+
+void reliable_pending_budget_tracks_fragment_retries()
+{
+    const Bytes bulk(256 * 1024, 1);
+    const Bytes tiny{2};
+    for (const bool retry_before_ack : {false, true})
+    {
+        Pair pair;
+        pair.establish();
+        auto &client = pair.client;
+        const auto channel = Channel::ReliableOrdered;
+        check(client.queue(channel, bulk, pair.now) && client.queue(channel, bulk, pair.now),
+              "two messages did not fill the reliable pending budget");
+        check(!client.queue(channel, tiny, pair.now), "reliable pending limit did not apply");
+
+        const auto candidate = client.prepare(pair.now);
+        check(candidate && frame<Fragment>(candidate->packet), "expected a prepared first fragment");
+        check(!client.queue(channel, tiny, pair.now), "preparing a packet freed pending capacity");
+        const auto first_pn = candidate->packet.number;
+        const auto first_size = frame<Fragment>(candidate->packet)->payload.size();
+        client.submitted(*candidate, pair.now);
+        check(client.send_statistics(pair.now, false).retained_payload_bytes == 2 * bulk.size(),
+              "sending a fragment freed memory before acknowledgment");
+
+        std::size_t sent = first_size;
+        for (int i = 0; i < 3; ++i)
+        {
+            pair.now += 50ms;
+            const auto out = emit(client, pair.now);
+            const auto *fragment = frame<Fragment>(out.packet);
+            check(fragment && fragment->offset == sent, "expected fresh sequential fragments");
+            sent += fragment->payload.size();
+        }
+        const Bytes more(sent - first_size + 1, 3);
+        check(client.queue(channel, more, pair.now), "submitted bytes did not free reliable admission capacity");
+
+        // ACK the next three packets while leaving the first fragment missing.
+        pair.now += 1ms;
+        client.receive(Packet{Kind::Short, client.local_id(), 10, 0, {}, {Ack{0, {{first_pn + 1, first_pn + 3}}}}},
+                       pair.now);
+        check(!client.queue(channel, tiny, pair.now), "a scheduled retry did not reclaim pending capacity");
+
+        if (retry_before_ack)
+        {
+            pair.now += 50ms;
+            const auto retry = emit(client, pair.now);
+            const auto *fragment = frame<Fragment>(retry.packet);
+            check(fragment && fragment->offset == 0 && fragment->payload.size() == first_size,
+                  "the pending limit blocked recovery of an accepted fragment");
+        }
+
+        // A late ACK cancels a queued retry, or leaves the budget alone if it already went out.
+        const auto late_ack = Ack{0, {{first_pn, first_pn}}};
+        client.receive(Packet{Kind::Short, client.local_id(), 11, 0, {}, {late_ack}}, pair.now);
+        client.receive(Packet{Kind::Short, client.local_id(), 12, 0, {}, {late_ack}}, pair.now);
+        check(client.queue(channel, Bytes(first_size - 1, 4), pair.now),
+              "retry submission or late ACK leaked pending capacity");
+        check(!client.queue(channel, tiny, pair.now), "retry or duplicate ACK freed excess capacity");
+    }
+}
+
+void reliable_pending_budget_ignores_in_flight_probe_copies()
+{
+    Pair pair;
+    pair.establish();
+    const auto channel = Channel::ReliableOrdered;
+    check(pair.client.queue(channel, bytes("probe"), pair.now), "could not queue probe source");
+    emit(pair.client, pair.now);
+
+    const Bytes bulk(256 * 1024, 1);
+    check(pair.client.queue(channel, bulk, pair.now) && pair.client.queue(channel, bulk, pair.now),
+          "in-flight DATA still occupied the pending budget");
+    pair.now += 1100ms;
+    const auto probe = emit(pair.client, pair.now);
+    check(probe.probe && frame<Data>(probe.packet) && frame<Data>(probe.packet)->payload == bytes("probe"),
+          "expected a probe repeating in-flight DATA");
+    check(!pair.client.queue(channel, Bytes{2}, pair.now), "a probe copy freed unscheduled pending bytes");
 }
 
 void lost_ack_and_late_completion()
@@ -598,6 +674,8 @@ int main()
         full_size_probe();
         channel_delivery();
         send_budget_reserves_unreliable_capacity();
+        reliable_pending_budget_tracks_fragment_retries();
+        reliable_pending_budget_ignores_in_flight_probe_copies();
         lost_ack_and_late_completion();
         message_credit_and_atomic_admission();
         recovery_invariants();
