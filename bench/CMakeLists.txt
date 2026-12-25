@@ -11,6 +11,9 @@ target_link_libraries(transport_bench PRIVATE udp_transport)
 target_include_directories(transport_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(transport_bench PRIVATE BENCH_BUILD_TYPE="$<CONFIG>")
 
+add_executable(transport_rtt_step rtt_step.cpp)
+target_link_libraries(transport_rtt_step PRIVATE udp_transport)
+
 include(FetchContent)
 if(BENCH_ENET)
     FetchContent_Declare(bench_enet
