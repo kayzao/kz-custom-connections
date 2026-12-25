@@ -195,9 +195,9 @@ namespace transport
     }
 
     /**
-     * Samples the RTT for the given packet and updates the RTT estimates.
+     * Updates the RTT estimates and returns the sample used after ACK-delay adjustment.
      */
-    void Recovery::sample_rtt(Time now, const Transmission &packet, std::uint16_t delay_us)
+    Duration Recovery::sample_rtt(Time now, const Transmission &packet, std::uint16_t delay_us)
     {
         latest_rtt_ = std::max(minimum_clock_interval, now - packet.time);
         min_rtt_ = std::min(min_rtt_, latest_rtt_);
@@ -206,13 +206,14 @@ namespace transport
             first_sample_ = now;
             srtt_ = latest_rtt_;
             rttvar_ = latest_rtt_ / initial_rtt_variance_divisor;
-            return;
+            return latest_rtt_;
         }
         const auto delay = std::min(Duration{std::chrono::microseconds{delay_us}}, Duration{max_ack_delay});
         const auto adjusted = latest_rtt_ - min_rtt_ >= delay ? latest_rtt_ - delay : latest_rtt_;
         const auto variation = adjusted > srtt_ ? adjusted - srtt_ : srtt_ - adjusted;
         rttvar_ = ((variance_weight_divisor - 1) * rttvar_ + variation) / variance_weight_divisor;
         srtt_ = ((rtt_weight_divisor - 1) * srtt_ + adjusted) / rtt_weight_divisor;
+        return adjusted;
     }
 
     /**
@@ -249,8 +250,11 @@ namespace transport
      * when progress is acknowledged. Returns the transmissions acknowledged for
      * the first time. Uses `now` for RTT sampling and ledger cleanup.
      */
-    std::vector<Transmission> Recovery::on_ack(std::span<const Ack> acks, Time now)
+    std::vector<Transmission> Recovery::on_ack(std::span<const Ack> acks, Time now,
+                                               std::optional<RttSample> *sample)
     {
+        if (sample)
+            sample->reset();
         if (acks.empty())
             return {};
         std::vector<Range> ranges;
@@ -296,7 +300,9 @@ namespace transport
             {
                 if (ack.ranges.front().last == latest.number && ack.delay_us != Ack::saturated_delay_us)
                 {
-                    sample_rtt(now, latest, ack.delay_us);
+                    const auto adjusted = sample_rtt(now, latest, ack.delay_us);
+                    if (sample)
+                        *sample = RttSample{latest_rtt_, adjusted, srtt_, rttvar_, base_pto()};
                     break;
                 }
             }
