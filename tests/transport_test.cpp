@@ -73,7 +73,7 @@ void wire_format()
 {
     const Packet connect{Kind::Connect, 0, 0, 100};
     auto encoded = encode(connect);
-    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 5, "CONNECT wire layout");
+    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 6, "CONNECT wire layout");
     check(decode(encoded).has_value(), "CONNECT round trip");
     auto previous = encoded;
     previous[1] = wire_version - 1;

@@ -36,7 +36,7 @@ namespace transport
     inline constexpr std::size_t close_frame_size = frame_header_size + sizeof(std::uint16_t); // Header and reason code.
     inline constexpr std::size_t ping_frame_size = frame_header_size; // PING has an empty body.
     inline constexpr std::size_t max_ack_ranges = 32; // Largest legal range count in one ACK.
-    inline constexpr std::uint8_t wire_version = 5; // Protocol version in both long headers.
+    inline constexpr std::uint8_t wire_version = 6; // Protocol version in both long headers.
     inline constexpr Number no_connection_id = 0; // CONNECT has no remote CID yet. Allocated CIDs are nonzero.
 
     bool reliable(Channel channel);
