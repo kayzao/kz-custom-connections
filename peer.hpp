@@ -146,6 +146,30 @@ namespace transport
             Bytes bytes; ///< Payload bytes retained until send commitment.
             Time queued_at; ///< Enqueue time used for queue timeout handling.
         };
+        /** Payload and slot usage for one class of outbound messages. */
+        struct SendQueueUsage
+        {
+            std::size_t bytes = 0;
+            std::size_t messages = 0;
+
+            bool has_room(std::size_t payload_size, std::size_t byte_limit, std::size_t message_limit) const
+            {
+                return messages < message_limit && payload_size <= byte_limit - bytes;
+            }
+
+            void add(std::size_t payload_size)
+            {
+                bytes += payload_size;
+                ++messages;
+            }
+
+            void release(std::size_t payload_size)
+            {
+                bytes -= payload_size;
+                --messages;
+            }
+        };
+
         /** Reliable message retained until packet acknowledgment, with retry state. */
         struct ReliableSend
         {
@@ -297,7 +321,7 @@ namespace transport
         // Used by client to include ACK for a CONNECT_ACCEPT packet, and by server to include ACK for a CONNECT packet.
         std::optional<Proof> handshake_proof_;
         bool proof_due_ = false;
-        std::set<Number> handshake_sent_;
+        std::map<Number, Time> handshake_sent_; // Keep the submission time of each handshake attempt.
         // The time at which the handshake should be completed, used to detect handshake timeouts.
         Time handshake_deadline_;
         // The time at which the next handshake packet should be sent, used for retransmissions and backoff.
@@ -312,7 +336,7 @@ namespace transport
 
         ReceiveHistory received_;
         Recovery recovery_;
-        std::array<std::deque<Queued>, channels> outgoing_;
+        std::array<std::deque<Queued>, channels> outgoing_; // Queued messages per channel, including reliable and unreliable.
         std::array<std::uint64_t, channels> sequence_{};
         std::map<MessageId, ReliableSend> reliable_;
         std::map<MessageId, Assembly> assemblies_; // Full storage is charged on first fragment.
@@ -322,8 +346,14 @@ namespace transport
         std::bitset<reliable_sequence_window> unordered_;
         Inbox inbox_;
         std::optional<Number> latest_sequenced_;
-        std::size_t queued_bytes_ = 0;
-        std::size_t queued_messages_ = 0;
+        SendQueueUsage reliable_send_usage_; // Queued messages and payloads retained for retransmission.
+        std::size_t reliable_pending_bytes_ = 0; // Payload bytes waiting for first submission or a scheduled retry.
+        SendQueueUsage unreliable_send_usage_; // Queued messages leave this budget on submission.
+        SendQueueUsage total_send_usage() const
+        {
+            return {reliable_send_usage_.bytes + unreliable_send_usage_.bytes,
+                    reliable_send_usage_.messages + unreliable_send_usage_.messages};
+        }
         std::optional<PeerSendStatistics> send_statistics_;
         unsigned next_channel_ = 0;
 

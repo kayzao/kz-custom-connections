@@ -195,11 +195,15 @@ namespace transport
         const MessageId id{fragment.channel, fragment.sequence};
         const auto entry = reliable_.find(id);
         auto &send = entry == reliable_.end() ? begin_reliable(id, now) : entry->second;
-        send.retry_fragments.erase(fragment.offset);
         if (send.next_offset == fragment.offset)
         {
             send.fragments.emplace(fragment.offset, fragment.payload.size());
             send.next_offset += static_cast<Number>(fragment.payload.size());
+            reliable_pending_bytes_ -= fragment.payload.size();
+        }
+        else if (send.retry_fragments.erase(fragment.offset))
+        {
+            reliable_pending_bytes_ -= fragment.payload.size();
         }
     }
 
@@ -212,18 +216,21 @@ namespace transport
         if (reliable(data.channel))
         {
             const auto existing = reliable_.find(id);
-            if (existing != reliable_.end())
+            if (existing == reliable_.end())
+            {
+                begin_reliable(id, now);
+                reliable_pending_bytes_ -= data.payload.size();
+            }
+            else if (existing->second.retry)
             {
                 existing->second.retry = false;
-                return;
+                reliable_pending_bytes_ -= data.payload.size();
             }
-            begin_reliable(id, now);
             return;
         }
         if (numbered(data.channel))
             ++sequence_[index(data.channel)];
-        queued_bytes_ -= data.payload.size();
-        --queued_messages_;
+        unreliable_send_usage_.release(data.payload.size());
         outgoing_[index(data.channel)].pop_front();
     }
 
@@ -261,7 +268,7 @@ namespace transport
     }
 
     /**
-     * Builds handshake packets for client or server.
+     * Builds handshake packets for client or server, returning nullopt if handshake isn't valid right now.
      */
     std::optional<Outbound> Peer::prepare_long(Time now) const
     {
@@ -369,7 +376,7 @@ namespace transport
         {
             append_proof(out, now);
             auto budget = limit - packet_size(out.packet);
-            if (credit_deadline_ && (now >= *credit_deadline_ || queued_messages_ != 0) && budget >= credit_frame_size)
+            if (credit_deadline_ && (now >= *credit_deadline_ || total_send_usage().messages != 0) && budget >= credit_frame_size)
             {
                 out.packet.frames.emplace_back(local_credit_);
                 budget -= credit_frame_size;
@@ -420,8 +427,9 @@ namespace transport
     PeerSendStatistics Peer::send_statistics(Time now, bool socket_blocked) const
     {
         auto stats = send_statistics_.value_or(PeerSendStatistics{});
-        stats.retained_payload_bytes = queued_bytes_;
-        stats.retained_messages = queued_messages_;
+        const auto usage = total_send_usage();
+        stats.retained_payload_bytes = usage.bytes;
+        stats.retained_messages = usage.messages;
         if (!can_send())
             return stats;
 
@@ -478,7 +486,7 @@ namespace transport
         {
             // If the packet is a handshake packet, record it for future ACK validation and retransmission handling.
             if (phase_ == Phase::Connecting || phase_ == Phase::Unconfirmed || phase_ == Phase::Accepting)
-                handshake_sent_.insert(packet.number);
+                handshake_sent_.emplace(packet.number, now);
             handshake_send_at_ = now + handshake_backoff_;
             handshake_backoff_ = std::min(handshake_backoff_ * retry_backoff_factor, Duration{maximum_retry_interval});
             if (packet.kind == Kind::Accept)

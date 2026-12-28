@@ -72,9 +72,22 @@ namespace transport
     class Recovery
     {
     public:
+        struct RttSample
+        {
+            Duration raw;
+            Duration adjusted;
+            Duration smoothed;
+            Duration variation;
+            Duration base_probe_timeout;
+        };
+
+        /** Sets a provisional RTT until the first regular packet sample. */
+        void seed_initial_rtt(Duration elapsed);
         void on_sent(Transmission transmission, bool probe);
         void on_ack_only_sent(Number pn);
-        std::vector<Transmission> on_ack(std::span<const Ack> acks, Time now);
+        /** Optionally reports the new RTT sample accepted while processing these ACKs. */
+        std::vector<Transmission> on_ack(std::span<const Ack> acks, Time now,
+                                         std::optional<RttSample> *sample = nullptr);
         std::vector<Transmission> detect_loss(Time now);
         std::optional<Time> loss_deadline() const;
         std::optional<Time> probe_deadline() const;
@@ -107,7 +120,7 @@ namespace transport
 
         Duration loss_delay() const;
         Duration base_pto() const;
-        void sample_rtt(Time now, const Transmission &packet, std::uint16_t delay_us);
+        Duration sample_rtt(Time now, const Transmission &packet, std::uint16_t delay_us);
         void grow_window(const Transmission &packet);
         void expire_retired(Time now);
         void check_persistent_congestion();

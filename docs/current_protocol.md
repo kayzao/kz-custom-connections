@@ -191,7 +191,11 @@ send_message(peer, channel, payload)
        | hard failure: report disconnection
 ```
 
-`send_message()` copies the payload into the channel's FIFO. The peer may hold up to 512 KiB of payload and 8,192 messages across unsent work and retained reliable sends. A full local queue yields `false`. This is local admission, separate from permission to put a message on the wire. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
+`send_message()` copies the payload into the channel's FIFO. Each peer can hold up to 1 MiB plus 4 KiB of outbound payload and 8,256 messages. The two reliable channels share a 1 MiB and 8,192-message limit that includes full payload buffers retained for retransmission. This leaves 4 KiB and 64 slots for the two unreliable channels when reliable traffic reaches its limits. Unreliable traffic can use capacity beyond that reserve when available, up to 512 KiB and 8,192 messages.
+
+Reliable admission also checks a 512 KiB limit on payload bytes waiting for their first submission or a scheduled retry. Successful socket submission removes those bytes from the pending total. A late ACK can remove a scheduled retry from that total before it is sent again. Loss may take the pending total above 512 KiB, in which case new reliable sends wait for capacity while recovery continues. The full message buffer still counts against retained memory until every fragment is acknowledged.
+
+A full local queue yields `false`. Wire submission also depends on packet space, congestion, pacing, and any required receiver credit. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
 
 The scheduler rotates among peers and among channel starting positions. It gives each channel a turn per pass and repeats while a pass adds a frame. Within each channel it considers eligible retransmissions before new data. It can fill leftover space with a slice of the next reliable message. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
 
@@ -261,8 +265,8 @@ Each peer has one **NewReno-style** controller for its outbound direction, share
 
 | Mechanism | Current implementation |
 |---|---|
-| Starting point | Initial congestion window is 10 × 1,200 = 12,000 bytes. Before a sample, RTT is 333 ms and variation starts at half that. |
-| RTT update | A suitable ACK of the latest newly acknowledged tracked transmission supplies a sample. The sampler caps reported ACK delay compensation at 5 ms and preserves the minimum observed RTT. Later samples use 1/8 weight for smoothed RTT and 1/4 for variation. |
+| Starting point | Initial congestion window is 10 × 1,200 = 12,000 bytes. RTT defaults to 333 ms and variation starts at half that. The client can seed pacing and recovery timers with the elapsed time from a submitted CONNECT to the first valid ACCEPT that acknowledges it. A saturated ACK delay leaves the fallback in place. |
+| RTT update | The first suitable ACK of a tracked transmission replaces the handshake seed and initializes the minimum RTT. The sampler caps reported ACK delay compensation at 5 ms and preserves the minimum observed RTT. Later samples use 1/8 weight for smoothed RTT and 1/4 for variation. |
 | Normal send gate | Packet fits in `max(cwnd − in_flight, 0)` and the 1,200-byte cap, pacing permits a send, and the ledger has fewer than 4,096 active entries. |
 | Pacing | A submission schedules the next send roughly `smoothed_RTT × packet_bytes / cwnd` later, with a minimum clock tick. Idle time does not accrue a send burst. |
 | Growth | Slow start increases the window by newly ACKed in-flight bytes. Congestion avoidance accumulates approximately `1,200 × acked_bytes / cwnd`, roughly one datagram of growth per window acknowledged. |
