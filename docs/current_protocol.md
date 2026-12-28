@@ -1,6 +1,6 @@
 # Current UDP transport reference
 
-This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **4**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
+This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **5**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
 
 - [Wire format](#wire-format)
 - [Endpoint and handshake](#endpoint-and-handshake)
@@ -26,7 +26,7 @@ The OS supplies the IPv4 and UDP headers. All multibyte fields in the UDP payloa
 ```text
 bit        7 6 | 5 4  | 3 2 1 0
 meaning    PN  | kind | reserved
-v4 value   1 0 | k k  | 0 0 0 0
+v5 value   1 0 | k k  | 0 0 0 0
 ```
 
 | Kind bits | Prefix | Code | Header | Legal contents |
@@ -43,11 +43,11 @@ Each sender starts its own 32-bit packet number (PN) space at zero for a connect
 ```text
 CONNECT · 30 bytes
 offset  0    1    2              6           10     14               28
-        [80][04][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
+        [80][05][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
 
 CONNECT_ACCEPT · 42 bytes with the emitted one-range ACK
 offset  0    1    2           6           10     14               28
-        [90][04][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
+        [90][05][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
 
 SHORT · 9-byte header plus frames
 offset  0    1           5      9
@@ -393,4 +393,4 @@ The [simple client](../examples/simple_client.cpp) and [simple server](../exampl
 | GameNetworkingSockets | Open or accept a connection, send reliable or unreliable messages, and poll for messages or state changes. | Both expose message choices. Valve's library also provides fragmentation and reassembly, prioritized/weighted lanes and packet encryption. Its local receive buffer limits have different semantics from the explicit cumulative grants here. [Valve overview](https://github.com/ValveSoftware/GameNetworkingSockets) |
 | KCP | Supply packet input, drive update timers and provide an output callback for a conversation. | KCP is a reliability engine that the caller integrates with its own datagram transport. Its windows count segments. This project owns the UDP socket, peer handshake and event loop integration, and exposes both reliable and unreliable channels on one connection. [KCP integration and configuration](https://github.com/skywind3000/kcp/blob/master/README.en.md) |
 
-These projects use distinct wire formats. A peer for this repository must implement the current v4 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.
+These projects use distinct wire formats. A peer for this repository must implement the current v5 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.

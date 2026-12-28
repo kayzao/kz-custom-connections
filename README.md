@@ -1,7 +1,7 @@
 # Custom protocol over UDP
 
 This repository contains a C++20 transport library over IPv4 UDP. The current
-wire format is version `4`. It supports multiple peers, four delivery modes,
+wire format is version `5`. It supports multiple peers, four delivery modes,
 packet ACK ranges, reliable retries, receiver credit, paced congestion control,
 reliable message fragmentation with byte-offset slices, and directional
 graceful close. See [the current protocol guide](docs/current_protocol.md) for

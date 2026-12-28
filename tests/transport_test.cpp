@@ -73,8 +73,11 @@ void wire_format()
 {
     const Packet connect{Kind::Connect, 0, 0, 100};
     auto encoded = encode(connect);
-    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 4, "CONNECT wire layout");
+    check(encoded.size() == 30 && encoded[0] == 0x80 && encoded[1] == 5, "CONNECT wire layout");
     check(decode(encoded).has_value(), "CONNECT round trip");
+    auto previous = encoded;
+    previous[1] = wire_version - 1;
+    check(!decode(previous), "previous wire version accepted");
     encoded[0] |= 1;
     check(!decode(encoded), "reserved prefix bit accepted");
     check(encode(Packet{Kind::Accept, 100, 0, 200, {}, {Ack{0, {{0, 0}}}}}).size() == 42, "ACCEPT size");
