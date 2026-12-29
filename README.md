@@ -140,3 +140,10 @@ custom sender plots such as queue retention, datagrams, retransmissions, and
 time spent waiting on flow credit, congestion, pacing, or the socket. Use
 `--detail-plots-dir DIR` for the full chart set. See the
 [benchmark runbook](docs/benchmark_plan.md#generate-png-reports) for details.
+
+## Cube 2: Sauerbraten
+
+The optional [Cube 2 integration](cube2/README.md) builds the Sauerbraten
+dedicated server and graphical client with selectable ENet, TCP, and custom
+transports. A scripted two-client trial measures movement relay, reliable
+chat delivery, and game ping against the dedicated server.

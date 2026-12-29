@@ -39,6 +39,25 @@ add_executable(cube2_server "${engine_server}"
 cube_engine_target(cube2_server)
 target_compile_definitions(cube2_server PRIVATE STANDALONE)
 
+add_executable(cube2_game_trial game_trial.cpp "${cube_source}/shared/tools.cpp")
+cube_engine_target(cube2_game_trial)
+target_compile_definitions(cube2_game_trial PRIVATE STANDALONE)
+if(APPLE)
+    target_link_options(cube2_game_trial PRIVATE "LINKER:-dead_strip")
+else()
+    target_compile_options(cube2_game_trial PRIVATE -ffunction-sections)
+    target_link_options(cube2_game_trial PRIVATE "LINKER:--gc-sections")
+endif()
+
+# The trial uses the standard C++ library's placement new/delete definitions.
+# Cube's own declarations are retained in the unmodified engine sources.
+set(trial_headers "${CMAKE_CURRENT_BINARY_DIR}/trial-headers")
+file(COPY "${cube_source}/shared/" DESTINATION "${trial_headers}" FILES_MATCHING PATTERN "*.h")
+file(READ "${cube_source}/shared/tools.h" cube_tools)
+string(REGEX REPLACE "inline void [^\n]*operator (new|delete)[^\n]*\n" "" cube_tools "${cube_tools}")
+file(WRITE "${trial_headers}/tools.h" "${cube_tools}")
+target_include_directories(cube2_game_trial BEFORE PRIVATE "${trial_headers}")
+
 option(CUBE2_BUILD_CLIENT "Build the graphical Sauerbraten client" OFF)
 set(CUBE2_SDL_FRAMEWORK_DIR "" CACHE PATH "Directory containing matching macOS SDL2 frameworks")
 if(CUBE2_BUILD_CLIENT)
