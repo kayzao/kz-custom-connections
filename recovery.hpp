@@ -93,6 +93,19 @@ namespace transport
         std::optional<Time> probe_deadline() const;
         Time next_send() const { return next_send_; }
         std::size_t available() const;
+        // The minimum cwnd is two datagrams. Even at the maximum reserve
+        // one intact retry can progress once the outstanding flight drains.
+#ifdef TRANSPORT_UPDATE_RESERVE_BYTES
+        static constexpr std::size_t update_reserve = TRANSPORT_UPDATE_RESERVE_BYTES;
+#else
+        static constexpr std::size_t update_reserve = 256;
+#endif
+        static_assert(update_reserve <= datagram_limit);
+        std::size_t bulk_available() const
+        {
+            const auto room = available();
+            return room > update_reserve ? room - update_reserve : 0;
+        }
         std::size_t in_flight() const { return in_flight_; }
         std::size_t cwnd() const { return cwnd_; }
         bool has_room() const { return active_packets_.size() < outstanding_packet_limit; }

@@ -69,6 +69,139 @@ struct Pair
     }
 };
 
+void update_window()
+{
+    Recovery recovery;
+    const auto cwnd = recovery.cwnd();
+    const auto reserve = Recovery::update_reserve;
+    check(recovery.bulk_available() + reserve == cwnd, "idle reserve does not match configuration");
+    recovery.on_sent({1, Time{}, cwnd - reserve, {}, {}}, false);
+    check(!recovery.bulk_available() && recovery.available() == reserve, "bulk took update allowance");
+    if (reserve < 100)
+        return;
+
+    for (bool mixed : {false, true})
+    {
+        Pair pair;
+        pair.establish();
+        auto &client = pair.client;
+        check(client.queue(Channel::ReliableOrdered, Bytes(64000), pair.now), "queue window filler");
+        std::size_t flight = 0;
+        while (cwnd - reserve - flight > datagram_limit)
+        {
+            const auto packet = emit(client, pair.now);
+            flight += packet_size(packet.packet);
+            check(!packet.probe && flight <= cwnd - reserve, "bulk exceeded reduced window");
+            pair.now += 50ms;
+        }
+        if (mixed)
+            check(client.queue(Channel::UnreliableUnordered, Bytes(64), pair.now), "queue mixed update");
+        if (const auto last = client.prepare(pair.now))
+        {
+            flight += packet_size(last->packet);
+            const auto *update = frame<Data>(last->packet);
+            check(!mixed || (update && !reliable(update->channel)), "mixed packet skipped update");
+            const auto update_bytes = mixed ? data_header_size(update->channel) + update->payload.size() : 0;
+            check(flight <= cwnd && flight - update_bytes <= cwnd - reserve,
+                  "reliable frames consumed update allowance");
+            client.submitted(*last, pair.now);
+            pair.now += 50ms;
+        }
+        check(!client.prepare(pair.now) && client.wakeup(pair.now, false) > pair.now,
+              "reserve-blocked bulk caused a busy wake");
+        check(client.send_statistics(pair.now, false).blocker == SendBlocker::CongestionWindow,
+              "diagnostics overlooked the bulk ceiling");
+        if (!mixed)
+        {
+            check(client.queue(Channel::UnreliableSequenced, Bytes(64), pair.now), "queue reserved update");
+            check(client.wakeup(pair.now, false) == pair.now, "reserved send opportunity lost");
+            const auto out = emit(client, pair.now);
+            check(!out.probe && frame<Data>(out.packet) && !frame<Fragment>(out.packet) &&
+                  flight + packet_size(out.packet) <= cwnd, "update failed to use reserved bytes safely");
+        }
+        client.receive(Packet{Kind::Short, client.local_id(), 10, 0, {}, {Ack{0, {{2, 3}}}}}, pair.now + 50ms);
+        const auto resumed = emit(client, pair.now + 100ms);
+        check(frame<Fragment>(resumed.packet), "ACK did not reopen bulk window");
+    }
+}
+
+void update_priority()
+{
+    constexpr auto ordered = Channel::ReliableOrdered;
+    constexpr auto events = Channel::UnreliableUnordered;
+    constexpr auto snapshots = Channel::UnreliableSequenced;
+    for (auto channel : {events, snapshots})
+    {
+        Pair pair;
+        pair.establish();
+        auto &client = pair.client;
+        check(client.queue(ordered, Bytes(4096), pair.now), "queue bulk before update");
+        check(client.queue(channel, Bytes(64), pair.now), "queue small update");
+        const auto candidate = client.prepare(pair.now);
+        const auto out = emit(client, pair.now);
+        check(candidate && encode(candidate->packet) == encode(out.packet), "prepare consumed priority");
+        const auto *first = std::get_if<Data>(&out.packet.frames.front());
+        check(first && first->channel == channel && frame<Fragment>(out.packet),
+              "update did not precede a shortened reliable fragment");
+        check(packet_size(out.packet) == datagram_limit, "mixed packet did not use available room");
+        deliver(pair.server, out, pair.now);
+        const auto ready = pair.server.take_delivery(pair.now);
+        check(ready && ready->channel == channel, "update blocked by incomplete reliable message");
+    }
+
+    Pair control;
+    control.establish();
+    control.client.receive(Packet{Kind::Short, control.client.local_id(), 10, 0, {}, {Ping{}}}, control.now);
+    check(control.client.queue(events, Bytes(64), control.now), "queue update with due ACK");
+    check(control.client.queue(ordered, Bytes(4096), control.now), "queue bulk with due ACK");
+    const auto packet = emit(control.client, control.now).packet;
+    check(packet.frames.size() >= 3 && std::holds_alternative<Ack>(packet.frames.front()) &&
+          std::get<Data>(packet.frames[1]).channel == events && frame<Fragment>(packet),
+          "due ACK and update did not precede bulk");
+
+    Pair flood;
+    flood.establish();
+    for (int i = 0; i < 2; ++i)
+        for (auto channel : {events, snapshots})
+            check(flood.client.queue(channel, Bytes(1100), flood.now), "queue update flood");
+    check(flood.client.queue(ordered, Bytes(4096), flood.now), "queue reliable under flood");
+    for (auto expected : {events, ordered, snapshots})
+    {
+        const auto out = emit(flood.client, flood.now);
+        if (expected == ordered)
+            check(frame<Fragment>(out.packet), "sustained updates starved reliable work");
+        else
+            check(frame<Data>(out.packet) && frame<Data>(out.packet)->channel == expected,
+                  "update channels did not rotate");
+        flood.now += 50ms;
+    }
+}
+
+void retry_priority()
+{
+    Pair pair;
+    pair.establish();
+    auto &client = pair.client;
+    const auto ch = Channel::ReliableUnordered;
+    check(client.queue(ch, Bytes(60), pair.now), "queue retry source");
+    const auto pn = emit(client, pair.now).packet.number;
+    for (int i = 0; i < 3; ++i)
+    {
+        pair.now += 20ms;
+        check(client.queue(ch, Bytes{1}, pair.now), "queue ACK source");
+        emit(client, pair.now);
+    }
+    pair.now += 10ms;
+    client.receive(Packet{Kind::Short, client.local_id(), 10, 0, {}, {Ack{0, {{pn+1, pn+3}}}}}, pair.now);
+    check(client.queue(Channel::ReliableOrdered, Bytes(4096), pair.now), "queue competing fresh work");
+    check(client.queue(Channel::UnreliableSequenced, Bytes(64), pair.now), "queue update ahead of retry");
+    const auto out = emit(client, pair.now);
+    const auto &frames = out.packet.frames;
+    check(frames.size() >= 3 && std::get<Data>(frames[0]).channel == Channel::UnreliableSequenced &&
+          std::get<Data>(frames[1]).channel == ch && std::get<Data>(frames[1]).sequence == 0 &&
+          std::holds_alternative<Fragment>(frames[2]), "expected update, cross-channel retry, then fresh data");
+}
+
 void ack_readiness()
 {
     Pair pair;
@@ -834,6 +967,9 @@ int main()
     try
     {
         wire_format();
+        update_window();
+        update_priority();
+        retry_priority();
         ack_readiness();
         readiness_does_not_commit();
         oldest_delivery_per_channel();

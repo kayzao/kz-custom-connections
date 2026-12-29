@@ -299,12 +299,13 @@ namespace transport
         };
 
         std::optional<DataSelection> next_data(Channel channel, const StagedData &staged,
-                                               std::size_t budget) const;
+                                               std::size_t budget, bool retries_only = false) const;
         std::optional<DataSelection> probe_data(Channel channel, const StagedData &staged,
                                                 std::size_t budget) const;
         static std::optional<DataSelection> select_fragment(MessageId id, const Bytes &bytes,
                                                             Number offset, std::size_t size, std::size_t budget);
-        bool has_data(std::size_t budget) const;
+        std::size_t bulk_budget(std::size_t used) const;
+        bool has_data(std::size_t budget, std::size_t bulk) const;
         void append_data(Packet &packet, std::size_t &budget, bool probe_retry) const;
 
         /** Moves the queued message into reliable tracking and charges its full credit on first submission. */
@@ -381,7 +382,9 @@ namespace transport
                     reliable_send_usage_.messages + unreliable_send_usage_.messages};
         }
         std::optional<PeerSendStatistics> send_statistics_;
-        unsigned next_channel_ = 0;
+        unsigned next_update_ = 0;
+        unsigned next_reliable_ = 0;
+        bool reliable_turn_ = false; // An update displaced reliable work on the previous send.
 
         Credit sent_total_{};
         Credit peer_credit_{};

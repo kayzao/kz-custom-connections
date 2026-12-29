@@ -74,7 +74,7 @@ namespace transport
     }
 
     std::optional<Peer::DataSelection> Peer::next_data(Channel channel, const StagedData &staged,
-                                                       std::size_t budget) const
+                                                       std::size_t budget, bool retries_only) const
     {
         const auto overhead = data_header_size(channel);
         if (budget <= overhead)
@@ -110,7 +110,7 @@ namespace transport
                         return slice;
                 }
 
-                if (send.next_offset == send.bytes.size())
+                if (retries_only || send.next_offset == send.bytes.size())
                     continue;
                 const auto selected = staged.selected.find({id, send.next_offset});
                 if (selected == staged.selected.end())
@@ -121,6 +121,8 @@ namespace transport
             }
         }
 
+        if (retries_only)
+            return std::nullopt;
         const auto ch = index(channel);
         const auto &queue = outgoing_[ch];
         if (staged.partial[ch] || staged.queued[ch] >= queue.size())
@@ -147,42 +149,49 @@ namespace transport
         return DataSelection{id, payload.subspan(offset, size), offset, static_cast<Number>(bytes.size())};
     }
 
-    bool Peer::has_data(std::size_t budget) const
+    std::size_t Peer::bulk_budget(std::size_t used) const
+    {
+        const auto limit = std::min(datagram_limit, recovery_.bulk_available());
+        return limit > used ? limit - used : 0;
+    }
+
+    bool Peer::has_data(std::size_t budget, std::size_t bulk) const
     {
         const StagedData empty;
         for (unsigned ch = 0; ch < channels; ++ch)
-            if (next_data(static_cast<Channel>(ch), empty, budget))
+            if (next_data(static_cast<Channel>(ch), empty, ch < reliable_channels ? bulk : budget))
                 return true;
         return false;
     }
 
-    /**
-     * Adds eligible data frames to a candidate packet in round-robin channel
-     * order. It reduces `budget` for each frame and stages selected messages,
-     * fragments, and new reliable credit in a local StagedData object; actual
-     * peer queues and sequence/credit counters are committed only after send.
-     * When `probe_retry` is true, adds a further pass that may retransmit
-     * outstanding reliable data so a PTO probe can carry useful recovery work.
-     *
-     * @param packet Candidate packet that receives the selected frames.
-     * @param budget Remaining encoded packet space; updated as frames are added.
-     * @param probe_retry Whether the extra PTO retransmission pass is enabled.
-     */
+    // Selection is speculative. Only submitted() advances either class cursor.
     void Peer::append_data(Packet &packet, std::size_t &budget, bool probe_retry) const
     {
         StagedData staged;
-        auto pass = [&](bool repeat_in_flight)
+        // Charge the header, proof and mandatory controls to the bulk allowance.
+        // An update consumes packet room but may use the reserved bytes.
+        auto bulk = bulk_budget(packet_size(packet));
+        enum class Pass { Update, Retry, Reliable, Probe };
+        auto pass = [&](Pass kind, bool one = false)
         {
+            const bool update = kind == Pass::Update;
+            const unsigned base = update ? reliable_channels : 0;
+            const unsigned count = update ? channels - reliable_channels : reliable_channels;
+            const unsigned first = update ? next_update_ : next_reliable_;
             bool added = false;
-            for (unsigned offset = 0; offset < channels; ++offset)
+            for (unsigned offset = 0; offset < count; ++offset)
             {
-                const auto channel = static_cast<Channel>((next_channel_ + offset) % channels);
-                const auto data = repeat_in_flight ? probe_data(channel, staged, budget)
-                                                   : next_data(channel, staged, budget);
+                const auto ch = base + (first + offset) % count;
+                const auto channel = static_cast<Channel>(ch);
+                const auto room = update ? budget : std::min(bulk, budget);
+                const auto data = kind == Pass::Probe ? probe_data(channel, staged, budget)
+                                                      : next_data(channel, staged, room, kind == Pass::Retry);
                 if (!data)
                     continue;
-                budget -= data->encoded_size();
-                const auto ch = index(channel);
+                const auto encoded = data->encoded_size();
+                budget -= encoded;
+                if (!update && kind != Pass::Probe)
+                    bulk -= encoded;
                 if (reliable(channel))
                 {
                     const auto size = data->payload.size();
@@ -199,17 +208,38 @@ namespace transport
                     ++staged.queued[ch];
                 packet.frames.emplace_back(data->materialize());
                 added = true;
+                if (one)
+                    break;
             }
             return added;
         };
 
-        while (pass(false))
+        // Bound priority under sustained traffic, including full-sized retries
+        // that cannot be shortened to share a packet with an update.
+        if (reliable_turn_ && !pass(Pass::Retry, true))
+            pass(Pass::Reliable, true);
+        pass(Pass::Update, true);
+        while (pass(Pass::Retry))
+        {
+        }
+        while (pass(Pass::Reliable))
+        {
+        }
+        while (pass(Pass::Update))
         {
         }
         if (probe_retry)
-            while (pass(true))
+        {
+            // Only PTO copies retain the recovery exception to the data limit.
+            while (pass(Pass::Probe))
             {
             }
+        }
+        else if (eliciting(packet))
+        {
+            // Optional piggybacked ACKs cannot silently fill the reserve.
+            budget = std::min(budget, bulk);
+        }
     }
 
     Peer::ReliableSend &Peer::begin_reliable(MessageId id, Time now)
@@ -374,7 +404,7 @@ namespace transport
             const bool credit = credit_deadline_ && budget >= credit_frame_size &&
                                 (now >= *credit_deadline_ || total_send_usage().messages != 0);
             const bool ping = establishment_ping_ && budget >= ping_frame_size;
-            if (credit || ping || has_data(budget))
+            if (credit || ping || has_data(budget, bulk_budget(header)))
                 return ShortPlan{ShortKind::Regular, budget, credit};
         }
 
@@ -421,8 +451,18 @@ namespace transport
         }
         if (plan.kind == ShortKind::Regular || (out.probe && !close_deadline_))
         {
+            // A due ACK gets one range before data. If it displaces all
+            // application work, the standalone ACK limit must still hold.
+            const auto ack = received_.deadline();
+            if (ack && *ack <= now && budget >= proof_size && ack_only_sent_.size() < ack_budget)
+            {
+                const auto before = frames.size();
+                append_acks(out.packet, now, proof_size);
+                if (frames.size() != before)
+                    budget -= proof_size;
+            }
             append_data(out.packet, budget, out.probe);
-            if (establishment_ping_ && !eliciting(out.packet))
+            if (establishment_ping_ && budget >= ping_frame_size && !eliciting(out.packet))
             {
                 frames.emplace_back(Ping{});
                 budget -= ping_frame_size;
@@ -472,9 +512,9 @@ namespace transport
             {
                 eligible = true;
                 // A smaller frame on the same channel can still fit an almost full window.
-                if (!fits_window && window > header)
-                    fits_window = header + frame->encoded_size() <= window ||
-                                  next_data(channel, {}, window - header).has_value();
+                const auto room = reliable(channel) ? bulk_budget(header) : (window > header ? window - header : 0);
+                if (!fits_window && room)
+                    fits_window = frame->encoded_size() <= room || next_data(channel, {}, room).has_value();
             }
             const auto &queue = outgoing_[ch];
             if (!reliable(channel) || queue.empty())
@@ -535,12 +575,28 @@ namespace transport
         }
 
         Transmission transmission{packet.number, now, packet_size(packet), {}, std::nullopt};
-        bool sent_data = false;
+        bool sent_update = false;
+        bool sent_reliable = false;
+        auto record_channel = [&](Channel channel)
+        {
+            if (reliable(channel))
+            {
+                if (!sent_reliable)
+                    next_reliable_ = (index(channel) + 1) % reliable_channels;
+                sent_reliable = true;
+            }
+            else
+            {
+                if (!sent_update)
+                    next_update_ = (index(channel) - reliable_channels + 1) % (channels - reliable_channels);
+                sent_update = true;
+            }
+        };
         for (const auto &frame : packet.frames)
         {
             if (const auto *data = std::get_if<Data>(&frame))
             {
-                sent_data = true;
+                record_channel(data->channel);
                 if (send_statistics_ && reliable(data->channel) && reliable_.contains({data->channel, data->sequence}))
                     ++send_statistics_->reliable_frames_retransmitted;
                 commit_data(*data, now);
@@ -549,7 +605,7 @@ namespace transport
             }
             else if (const auto *fragment = std::get_if<Fragment>(&frame))
             {
-                sent_data = true;
+                record_channel(fragment->channel);
                 if (send_statistics_)
                 {
                     const auto entry = reliable_.find({fragment->channel, fragment->sequence});
@@ -581,8 +637,15 @@ namespace transport
                 close_backoff_ = std::min(close_backoff_ * retry_backoff_factor, Duration{maximum_retry_interval});
             }
         }
-        if (sent_data)
-            next_channel_ = (next_channel_ + 1) % channels;
+        if (sent_update || sent_reliable)
+        {
+            reliable_turn_ = sent_update && !sent_reliable && reliable_pending_bytes_ != 0;
+            // Smaller fresh frames can fit even when a required retry cannot.
+            if (sent_update && sent_reliable)
+                for (unsigned ch = 0; ch < reliable_channels; ++ch)
+                    if (next_data(static_cast<Channel>(ch), {}, datagram_limit - short_header_size, true))
+                        reliable_turn_ = true;
+        }
         if (eliciting(packet))
         {
             establishment_ping_ = false;
