@@ -81,8 +81,18 @@ namespace transport
 
     bool Inbox::push_unreliable(Delivery delivery)
     {
+        const bool sequenced = delivery.channel == Channel::UnreliableSequenced;
+        if (sequenced && pending_sequenced_)
+        {
+            // The peer has already checked the sequence. Replace the unread
+            // snapshot without changing its position or consuming another entry.
+            std::get<Delivery>(ready_[*pending_sequenced_]) = std::move(delivery);
+            return true;
+        }
         if (unreliable_count_ == unreliable_capacity)
             return false;
+        if (sequenced)
+            pending_sequenced_ = (ready_head_ + ready_count_) % ready_.size();
         push_ready(std::move(delivery));
         ++unreliable_count_;
         return true;
@@ -123,6 +133,8 @@ namespace transport
             result = std::move(std::get<Delivery>(front));
             --unreliable_count_;
         }
+        if (pending_sequenced_ == ready_head_)
+            pending_sequenced_.reset();
         front = SlotId{};
         ready_head_ = (ready_head_ + 1) % ready_.size();
         --ready_count_;

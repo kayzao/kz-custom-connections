@@ -52,7 +52,7 @@ namespace transport
         /** Appends a completed reliable slot to the delivery queue. Call once per slot. */
         void make_ready(SlotId slot);
 
-        /** Moves an unreliable message into the ready queue, or returns false if its separate allowance is full. */
+        /** Replaces an unread sequenced snapshot in place. Other arrivals require a free unreliable entry. */
         bool push_unreliable(Delivery delivery);
 
         /**
@@ -110,5 +110,6 @@ namespace transport
         std::size_t ready_head_ = 0;
         std::size_t ready_count_ = 0;
         std::size_t unreliable_count_ = 0;
+        std::optional<std::size_t> pending_sequenced_; // Ring index of the unread sequenced delivery.
     };
 } // namespace transport

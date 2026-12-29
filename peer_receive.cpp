@@ -490,9 +490,8 @@ namespace transport
     }
 
     /**
-     * Applies unreliable channel rules: unordered messages are delivered on
-     * arrival, while sequenced messages are delivered only when newer than the
-     * last delivered message on that channel.
+     * Queues unordered messages as they arrive. Sequenced messages must be
+     * newer than the last admitted sequence and can replace an unread snapshot.
      */
     void Peer::deliver_unreliable(Data &data, Number pn)
     {

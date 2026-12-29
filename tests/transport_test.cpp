@@ -322,6 +322,49 @@ void channel_delivery()
     check(!pair.server.take_delivery(pair.now), "stale sequenced data delivered");
 }
 
+void newest_unread_snapshot()
+{
+    Pair pair;
+    pair.establish();
+    auto &server = pair.server;
+    const auto snapshot = Channel::UnreliableSequenced;
+    const auto event = Channel::UnreliableUnordered;
+    server.receive(Packet{Kind::Short, server.local_id(), 10, 0, {}, {
+        Data{event, 0, bytes("before")}, Data{snapshot, 3, bytes("old")}, Data{event, 0, bytes("after")}}}, pair.now);
+    server.receive(Packet{Kind::Short, server.local_id(), 11, 0, {}, {Data{snapshot, 5, bytes("new")}}}, pair.now);
+    server.receive(Packet{Kind::Short, server.local_id(), 12, 0, {}, {Data{snapshot, 4, bytes("stale")}}}, pair.now);
+
+    const auto before = server.take_delivery(pair.now);
+    const auto latest = server.take_delivery(pair.now);
+    const auto after = server.take_delivery(pair.now);
+    check(before && before->payload == bytes("before") && after && after->payload == bytes("after"),
+          "snapshot replacement reordered unrelated events");
+    check(latest && latest->packet_number == 11 && latest->payload == bytes("new"),
+          "snapshot replacement lost its payload or packet number");
+    check(!server.take_delivery(pair.now), "more than one unread snapshot");
+
+    server.receive(Packet{Kind::Short, server.local_id(), 13, 0, {}, {
+        Data{snapshot, 5, bytes("duplicate")}, Data{snapshot, 6, bytes("next")}}}, pair.now);
+    const auto next = server.take_delivery(pair.now);
+    check(next && next->payload == bytes("next") && !server.take_delivery(pair.now),
+          "reading a snapshot did not free its queue position");
+}
+
+void replace_snapshot_at_capacity()
+{
+    Inbox inbox(1, 1);
+    const auto snapshot = Channel::UnreliableSequenced;
+    const auto event = Channel::UnreliableUnordered;
+    check(inbox.push_unreliable({snapshot, 0, Bytes{1}}), "queue initial snapshot");
+    for (Number i = 1; i < 256; ++i)
+        check(inbox.push_unreliable({event, i, Bytes{2}}), "fill unreliable slots");
+    check(!inbox.push_unreliable({event, 256, Bytes{3}}), "unreliable queue exceeded its limit");
+    check(inbox.push_unreliable({snapshot, 257, Bytes{4}}), "full queue rejected replacement");
+    const auto latest = inbox.take();
+    check(latest && latest->packet_number == 257, "replacement lost its place");
+    check(inbox.push_unreliable({snapshot, 258, Bytes{5}}), "snapshot count leaked after replacement");
+}
+
 void send_budget_reserves_unreliable_capacity()
 {
     Pair bytes_full;
@@ -800,6 +843,8 @@ int main()
         lost_opening_packets();
         full_size_probe();
         channel_delivery();
+        newest_unread_snapshot();
+        replace_snapshot_at_capacity();
         send_budget_reserves_unreliable_capacity();
         reliable_pending_budget_tracks_fragment_retries();
         reliable_pending_budget_ignores_in_flight_probe_copies();
