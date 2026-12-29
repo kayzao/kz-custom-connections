@@ -46,3 +46,8 @@ option(BUILD_BENCHMARKS "Build the transport benchmark harness" OFF)
 if(BUILD_BENCHMARKS)
     add_subdirectory(bench)
 endif()
+
+set(CUBE2_SOURCE_DIR "" CACHE PATH "Cube 2: Sauerbraten checkout for the optional transport comparison")
+if(CUBE2_SOURCE_DIR)
+    add_subdirectory(cube2)
+endif()

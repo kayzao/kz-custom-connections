@@ -1,0 +1,14 @@
+#pragma once
+#include "transport.hpp"
+
+#define enet_host_create cube_host_create
+#define enet_host_destroy cube_host_destroy
+#define enet_host_connect cube_host_connect
+#define enet_host_check_events cube_host_check_events
+#define enet_host_service cube_host_service
+#define enet_host_flush cube_host_flush
+#define enet_host_bandwidth_limit cube_host_bandwidth_limit
+#define enet_peer_send cube_peer_send
+#define enet_peer_disconnect cube_peer_disconnect
+#define enet_peer_reset cube_peer_reset
+#define enet_peer_throttle_configure cube_peer_throttle_configure
