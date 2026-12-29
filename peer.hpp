@@ -152,6 +152,7 @@ namespace transport
             std::size_t bytes = 0;
             std::size_t messages = 0;
 
+            // Checks if payload size can fit in given message count limit and byte limit, knowing current message count and bytes
             bool has_room(std::size_t payload_size, std::size_t byte_limit, std::size_t message_limit) const
             {
                 return messages < message_limit && payload_size <= byte_limit - bytes;

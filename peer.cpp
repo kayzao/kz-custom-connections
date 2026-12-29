@@ -84,16 +84,24 @@ namespace transport
             throw std::length_error("invalid channel or application message size");
         if (!can_send())
             throw std::logic_error("peer cannot accept application sends");
+
         const bool is_reliable = reliable(channel);
-        if (is_reliable && (reliable_pending_bytes_ >= reliable_pending_byte_limit ||
-                            payload.size() > reliable_pending_byte_limit - reliable_pending_bytes_))
+        const bool reliable_pending_has_room =
+            !is_reliable ||
+            (reliable_pending_bytes_ < reliable_pending_byte_limit &&
+             payload.size() <= reliable_pending_byte_limit - reliable_pending_bytes_);
+        if (!reliable_pending_has_room)
             return false;
 
         auto &usage = is_reliable ? reliable_send_usage_ : unreliable_send_usage_;
         const auto byte_limit = is_reliable ? reliable_retained_byte_limit : unreliable_send_byte_limit;
-        if (!usage.has_room(payload.size(), byte_limit, send_message_limit) ||
-            !total_send_usage().has_room(payload.size(), reliable_retained_byte_limit + unreliable_byte_reserve,
-                                        send_message_limit + unreliable_message_reserve))
+        const bool class_queue_has_room =
+            usage.has_room(payload.size(), byte_limit, send_message_limit);
+        const bool shared_queue_has_room =
+            total_send_usage().has_room(payload.size(),
+                                        reliable_retained_byte_limit + unreliable_byte_reserve,
+                                        send_message_limit + unreliable_message_reserve);
+        if (!class_queue_has_room || !shared_queue_has_room)
             return false;
 
         outgoing_[index(channel)].push_back({Bytes(payload.begin(), payload.end()), now});
