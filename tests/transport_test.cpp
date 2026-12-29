@@ -69,6 +69,123 @@ struct Pair
     }
 };
 
+void ack_readiness()
+{
+    Pair pair;
+    pair.accept();
+    check(pair.client.wakeup(pair.now, false) == pair.now, "handshake proof did not wake");
+    deliver(pair.server, emit(pair.client, pair.now), pair.now);
+    deliver(pair.client, emit(pair.server, pair.now), pair.now);
+    deliver(pair.server, emit(pair.client, pair.now), pair.now);
+    pair.now += 10ms;
+
+    check(pair.client.queue(Channel::ReliableOrdered, Bytes{1}, pair.now), "queue delayed ACK source");
+    deliver(pair.server, emit(pair.client, pair.now), pair.now);
+    const auto deadline = pair.now + 5ms;
+    check(pair.server.wakeup(pair.now, false) == deadline, "incorrect delayed ACK deadline");
+    check(!pair.server.prepare(deadline - 1us), "delayed ACK sent early");
+    const auto ack = emit(pair.server, deadline);
+    check(frame<Ack>(ack.packet), "delayed ACK missing");
+
+    // Use the remaining standalone ACK allowance, then check its exact reset time.
+    for (Number pn = 10; pn <= 41; ++pn)
+    {
+        pair.server.receive(Packet{Kind::Short, pair.server.local_id(), pn, 0, {}, {Ping{}}}, deadline);
+        if (pn < 41)
+            emit(pair.server, deadline);
+    }
+    check(!pair.server.prepare(deadline), "standalone ACK budget exceeded");
+    check(pair.server.wakeup(deadline, false) == deadline + 5ms, "ACK budget did not defer wakeup");
+    const auto resumed = emit(pair.server, deadline + 5ms);
+    check(frame<Ack>(resumed.packet), "ACK budget did not reopen");
+}
+
+void readiness_does_not_commit()
+{
+    Pair pair;
+    pair.establish();
+    auto &client = pair.client;
+    client.enable_send_statistics();
+    check(client.queue(Channel::ReliableOrdered, Bytes(1500, 7), pair.now), "queue fragmented message");
+    const auto original = client.prepare(pair.now);
+    check(original && frame<Fragment>(original->packet), "expected first slice");
+    check(client.wakeup(pair.now, false) == pair.now, "sendable slice did not wake immediately");
+    check(client.wakeup(pair.now, true) != pair.now, "blocked socket requested another send");
+    check(client.send_statistics(pair.now, true).blocker == SendBlocker::Socket, "missing socket blocker");
+    const auto again = client.prepare(pair.now);
+    check(again && encode(again->packet) == encode(original->packet), "readiness changed pending packet");
+
+    client.submitted(*original, pair.now);
+    const auto next = client.wakeup(pair.now, false);
+    check(next && *next > pair.now, "partial message bypassed pacing");
+    const auto tail = emit(client, *next);
+    const auto slice = frame<Fragment>(tail.packet);
+    check(slice && slice->offset + slice->payload.size() == 1500, "missing partial message tail");
+
+    const auto probe_at = client.wakeup(*next, false);
+    check(probe_at && *probe_at > *next, "retained bytes caused an immediate wake");
+    check(!client.prepare(*probe_at - 1us), "in-flight bytes were repeated before PTO");
+    check(client.wakeup(*probe_at, false) == probe_at, "due probe did not wake");
+    const auto probe = emit(client, *probe_at);
+    check(probe.probe && frame<Ping>(probe.packet) && frame<Fragment>(probe.packet),
+          "real probe lost its in-flight slice");
+}
+
+void oldest_delivery_per_channel()
+{
+    Pair pair;
+    pair.establish();
+    auto &client = pair.client;
+    const auto start = pair.now;
+    check(client.queue(Channel::ReliableOrdered, Bytes{1}, start), "queue first ordered");
+    const auto first = emit(client, start);
+    check(client.queue(Channel::ReliableUnordered, Bytes{2}, start + 20ms), "queue unordered");
+    emit(client, start + 20ms);
+    check(client.queue(Channel::ReliableOrdered, Bytes{3}, start + 40ms), "queue second ordered");
+    emit(client, start + 40ms);
+
+    const auto pn = first.packet.number;
+    client.receive(Packet{Kind::Short, client.local_id(), 10, 0, {}, {Ack{0, {{pn, pn}}}}}, start + 60ms);
+    // Ignore send opportunities so only the independent timer deadlines are visible.
+    const auto deadline = start + 20ms + 30s;
+    check(client.wakeup(start + 60ms, true) == deadline, "wrong channel chosen after retiring oldest send");
+    const auto probe = emit(client, start + 2s);
+    check(probe.probe, "expected a retransmission probe");
+    check(client.wakeup(start + 2s, true) == deadline, "probe restarted the delivery timer");
+    client.tick(deadline - 1us);
+    check(!client.take_disconnected(), "delivery timeout fired early");
+    client.tick(deadline);
+    const auto event = client.take_disconnected();
+    check(event && event->failure == Failure::DeliveryTimeout, "oldest outstanding delivery did not expire");
+}
+
+void late_ack_removes_retry_work()
+{
+    Pair pair;
+    pair.establish();
+    auto &client = pair.client;
+    const auto channel = Channel::ReliableOrdered;
+    check(client.queue(channel, Bytes{1}, pair.now), "queue lost DATA");
+    const auto first = emit(client, pair.now).packet.number;
+    for (int i = 0; i < 3; ++i)
+    {
+        pair.now += 20ms;
+        check(client.queue(channel, Bytes{2}, pair.now), "queue later DATA");
+        emit(client, pair.now);
+    }
+    pair.now += 10ms;
+    const auto last = first + 3;
+    client.receive(Packet{Kind::Short, client.local_id(), 10, 0, {}, {Ack{0, {{first + 1, last}}}}}, pair.now);
+    const auto retry = client.prepare(pair.now);
+    check(retry && frame<Data>(retry->packet) && frame<Data>(retry->packet)->sequence == 0,
+          "loss did not schedule the missing sequence");
+    client.receive(Packet{Kind::Short, client.local_id(), 11, 0, {}, {Ack{0, {{first, first}}}}}, pair.now);
+    check(!client.prepare(pair.now), "late ACK left retry work");
+    check(client.queue(channel, Bytes{3}, pair.now), "queue fresh DATA");
+    const auto fresh = emit(client, pair.now);
+    check(frame<Data>(fresh.packet) && frame<Data>(fresh.packet)->sequence == 4, "stale retry blocked new work");
+}
+
 void wire_format()
 {
     const Packet connect{Kind::Connect, 0, 0, 100};
@@ -364,6 +481,9 @@ void message_credit_and_atomic_admission()
     pair.now += 10ms;
     deliver(pair.client, emit(pair.server, pair.now), pair.now);
     check(!pair.client.prepare(pair.now), "packet ACK incorrectly replenished message credit");
+    check(pair.client.wakeup(pair.now, false) > pair.now, "credit-blocked queue caused a busy loop");
+    check(pair.client.send_statistics(pair.now, false).blocker == SendBlocker::FlowCredit,
+          "credit-blocked queue reported the wrong blocker");
     check(pair.server.take_delivery(pair.now).has_value(), "missing message ownership transfer");
     pair.now += 10ms;
     const auto update = emit(pair.server, pair.now);
@@ -671,6 +791,10 @@ int main()
     try
     {
         wire_format();
+        ack_readiness();
+        readiness_does_not_commit();
+        oldest_delivery_per_channel();
+        late_ack_removes_retry_work();
         lost_final_ack();
         invalid_handshake_proofs();
         lost_opening_packets();

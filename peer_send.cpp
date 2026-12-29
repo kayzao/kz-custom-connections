@@ -22,22 +22,59 @@ namespace transport
                sequence < std::uint64_t{oldest->first.sequence} + reliable_sequence_window;
     }
 
-    /**
-     * Selects one eligible DATA or FRAGMENT frame for a channel without
-     * changing peer state. It prefers required reliable retries, otherwise
-     * packetizes the channel's queued message if sequence, credit, and byte
-     * budget allow it. Large reliable messages are split into FRAGMENT frames.
-     *
-     * @param channel Channel whose work is considered.
-     * @param staged Frames already selected for this candidate packet; used to
-     *               avoid selecting the same bytes twice and to stage credit.
-     * @param budget Remaining bytes available for the frame.
-     * @param probe_retry If true, also permits retransmitting in-flight reliable
-     *                    data for a PTO probe and does not start fresh queued work.
-     * @return The next eligible frame, or no value when nothing fits or is sendable.
-     */
-    std::optional<Frame> Peer::next_data(Channel channel, const StagedData &staged, std::size_t budget,
-                                         bool probe_retry) const
+    std::size_t Peer::DataSelection::encoded_size() const
+    {
+        const auto header = total ? fragment_header_size : data_header_size(id.channel);
+        return header + payload.size();
+    }
+
+    Frame Peer::DataSelection::materialize() const
+    {
+        Bytes bytes(payload.begin(), payload.end());
+        if (total)
+            return Fragment{id.channel, id.sequence, total, offset, std::move(bytes)};
+        return Data{id.channel, id.sequence, std::move(bytes)};
+    }
+
+    void Peer::update_send_work(MessageId id, const ReliableSend &send)
+    {
+        auto &work = send_work_[index(id.channel)];
+        const bool partial = send.next_offset > 0 && send.next_offset < send.bytes.size();
+        if (partial || send.retry || !send.retry_fragments.empty())
+            work.insert(id.sequence);
+        else
+            work.erase(id.sequence);
+    }
+
+    // Only an actual PTO packet may repeat data that is still in flight.
+    std::optional<Peer::DataSelection> Peer::probe_data(Channel channel, const StagedData &staged,
+                                                        std::size_t budget) const
+    {
+        if (!reliable(channel) || budget <= data_header_size(channel))
+            return std::nullopt;
+        for (auto item = reliable_.lower_bound({channel, 0});
+             item != reliable_.end() && item->first.channel == channel; ++item)
+        {
+            const auto &[id, send] = *item;
+            if (send.next_offset == 0)
+            {
+                if (!staged.selected.contains({id, 0}) && send.bytes.size() + data_header_size(channel) <= budget)
+                    return DataSelection{id, send.bytes};
+                continue;
+            }
+            for (const auto &[offset, size] : send.fragments)
+            {
+                if (staged.selected.contains({id, offset}))
+                    continue;
+                if (auto slice = select_fragment(id, send.bytes, offset, size, budget))
+                    return slice;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<Peer::DataSelection> Peer::next_data(Channel channel, const StagedData &staged,
+                                                       std::size_t budget) const
     {
         const auto overhead = data_header_size(channel);
         if (budget <= overhead)
@@ -49,51 +86,40 @@ namespace transport
         const auto fresh_fragment = [&](MessageId id, const Bytes &bytes, Number offset)
         {
             const auto room = budget > fragment_header_size ? budget - fragment_header_size : 0;
-            return make_fragment(id, bytes, offset, std::min({max_slice, room, bytes.size() - offset}), budget);
+            return select_fragment(id, bytes, offset, std::min({max_slice, room, bytes.size() - offset}), budget);
         };
 
         if (reliable(channel))
         {
-            for (auto item = reliable_.lower_bound({channel, 0});
-                 item != reliable_.end() && item->first.channel == channel; ++item)
+            for (const auto sequence : send_work_[index(channel)])
             {
-                const auto &[id, send] = *item;
-                if (send.next_offset == 0)
+                const MessageId id{channel, sequence};
+                const auto &send = reliable_.at(id);
+                if (send.retry)
                 {
-                    if ((send.retry || probe_retry) && !staged.selected.contains({id, 0}) &&
-                        send.bytes.size() <= budget - overhead)
-                        return Data{channel, id.sequence, send.bytes};
-                    continue;
-                }
-                if (probe_retry)
-                {
-                    for (const auto &[offset, size] : send.fragments)
-                        if (!staged.selected.contains({id, offset}))
-                            if (auto frame = make_fragment(id, send.bytes, offset, size, budget))
-                                return std::move(*frame);
+                    if (!staged.selected.contains({id, 0}) && send.bytes.size() <= budget - overhead)
+                        return DataSelection{id, send.bytes};
                     continue;
                 }
                 for (const auto offset : send.retry_fragments)
-                    if (!staged.selected.contains({id, offset}))
-                        if (auto frame = make_fragment(id, send.bytes, offset, send.fragments.at(offset), budget))
-                            return std::move(*frame);
+                {
+                    if (staged.selected.contains({id, offset}))
+                        continue;
+                    const auto size = send.fragments.at(offset);
+                    if (auto slice = select_fragment(id, send.bytes, offset, size, budget))
+                        return slice;
+                }
 
                 if (send.next_offset == send.bytes.size())
                     continue;
                 const auto selected = staged.selected.find({id, send.next_offset});
                 if (selected == staged.selected.end())
-                {
-                    if (auto frame = fresh_fragment(id, send.bytes, send.next_offset))
-                        return std::move(*frame);
-                    return std::nullopt;
-                }
+                    return fresh_fragment(id, send.bytes, send.next_offset);
                 // A staged tail can leave room to start another message on this channel.
                 if (send.next_offset + selected->second != send.bytes.size())
                     return std::nullopt;
             }
         }
-        if (probe_retry)
-            return std::nullopt;
 
         const auto ch = index(channel);
         const auto &queue = outgoing_[ch];
@@ -105,22 +131,29 @@ namespace transport
             return std::nullopt;
         const MessageId id{channel, static_cast<Number>(sequence)};
         if (bytes.size() <= message_limit(channel) && bytes.size() <= budget - overhead)
-            return Data{channel, id.sequence, bytes};
+            return DataSelection{id, bytes};
         if (reliable(channel))
-            if (auto frame = fresh_fragment(id, bytes, 0))
-                return std::move(*frame);
+            return fresh_fragment(id, bytes, 0);
         return std::nullopt;
     }
 
-    std::optional<Fragment> Peer::make_fragment(MessageId id, const Bytes &bytes, Number offset,
-                                                 std::size_t size, std::size_t budget)
+    std::optional<Peer::DataSelection> Peer::select_fragment(MessageId id, const Bytes &bytes,
+                                                            Number offset, std::size_t size, std::size_t budget)
     {
         if (size == 0 || size + fragment_header_size > budget ||
             (size < minimum_fragment_payload && size != bytes.size() - offset))
             return std::nullopt;
-        const auto start = bytes.begin() + offset;
-        return Fragment{id.channel, id.sequence, static_cast<Number>(bytes.size()),
-                        offset, Bytes(start, start + size)};
+        const std::span<const std::uint8_t> payload = bytes;
+        return DataSelection{id, payload.subspan(offset, size), offset, static_cast<Number>(bytes.size())};
+    }
+
+    bool Peer::has_data(std::size_t budget) const
+    {
+        const StagedData empty;
+        for (unsigned ch = 0; ch < channels; ++ch)
+            if (next_data(static_cast<Channel>(ch), empty, budget))
+                return true;
+        return false;
     }
 
     /**
@@ -144,27 +177,27 @@ namespace transport
             for (unsigned offset = 0; offset < channels; ++offset)
             {
                 const auto channel = static_cast<Channel>((next_channel_ + offset) % channels);
-                auto frame = next_data(channel, staged, budget, repeat_in_flight);
-                if (!frame)
+                const auto data = repeat_in_flight ? probe_data(channel, staged, budget)
+                                                   : next_data(channel, staged, budget);
+                if (!data)
                     continue;
-                budget -= frame_size(*frame);
+                budget -= data->encoded_size();
+                const auto ch = index(channel);
                 if (reliable(channel))
                 {
-                    const auto *fragment = std::get_if<Fragment>(&*frame);
-                    const auto size = fragment ? fragment->payload.size() : std::get<Data>(*frame).payload.size();
-                    const MessageId id{channel, fragment ? fragment->sequence : std::get<Data>(*frame).sequence};
-                    staged.selected.emplace(std::pair{id, fragment ? fragment->offset : Number{0}}, size);
-                    if (!reliable_.contains(id))
+                    const auto size = data->payload.size();
+                    staged.selected.emplace(std::pair{data->id, data->offset}, size);
+                    if (!reliable_.contains(data->id))
                     {
-                        ++staged.queued[index(channel)];
-                        staged.partial[index(channel)] = fragment && size < fragment->total;
-                        staged.credit.bytes += fragment ? fragment->total : size;
+                        ++staged.queued[ch];
+                        staged.partial[ch] = size < data->total;
+                        staged.credit.bytes += data->total ? data->total : size;
                         ++staged.credit.messages;
                     }
                 }
                 else
-                    ++staged.queued[index(channel)];
-                packet.frames.emplace_back(std::move(*frame));
+                    ++staged.queued[ch];
+                packet.frames.emplace_back(data->materialize());
                 added = true;
             }
             return added;
@@ -205,6 +238,7 @@ namespace transport
         {
             reliable_pending_bytes_ -= fragment.payload.size();
         }
+        update_send_work(id, send);
     }
 
     /**
@@ -224,6 +258,7 @@ namespace transport
             else if (existing->second.retry)
             {
                 existing->second.retry = false;
+                update_send_work(id, existing->second);
                 reliable_pending_bytes_ -= data.payload.size();
             }
             return;
@@ -239,7 +274,7 @@ namespace transport
      */
     void Peer::append_proof(Outbound &out, Time now) const
     {
-        if (!server_ && handshake_proof_ && (phase_ == Phase::Unconfirmed || proof_due_))
+        if (needs_proof())
         {
             out.packet.frames.emplace_back(received_.single_ack(handshake_proof_->pn, handshake_proof_->arrival, now));
             out.carries_proof = true;
@@ -291,121 +326,109 @@ namespace transport
         return Outbound{Packet{Kind::Accept, remote_id_, static_cast<Number>(next_pn_), local_id_, local_, {std::move(ack)}}};
     }
 
-    /**
-     * Builds a probe packet for the peer, used to test connectivity and trigger acknowledgments.
-     */
-    std::optional<Outbound> Peer::prepare_probe(Time now) const
+    bool Peer::needs_proof() const
     {
-        const auto deadline = recovery_.probe_deadline();
-
-        // Only build probe if the probe timer is due and the peer has room in its congestion window. If not, return no packet.
-        if (!deadline || now < *deadline || !recovery_.has_room())
-            return std::nullopt;
-        Outbound out{Packet{Kind::Short, remote_id_, static_cast<Number>(next_pn_)}, true};
-        append_proof(out, now);
-        /**
-         * PING is the wire signal for prompt ACK and retained-range reporting, including DATA probes.
-         */
-        out.packet.frames.emplace_back(Ping{});
-        auto budget = datagram_limit - packet_size(out.packet);
-
-        // If remaining budget, no pending CLOSE, and peer hasn't acked our credit, include a CREDIT frame to update the peer's view of our available capacity.
-        // Add credit frame, and decrease budget accordingly. Then append DATA frames and ACKs as possible within the remaining budget.
-        if (budget >= credit_frame_size && !close_deadline_ && !covers(acknowledged_credit_, local_credit_))
-        {
-            out.packet.frames.emplace_back(local_credit_);
-            budget -= credit_frame_size;
-        }
-        if (!close_deadline_)
-            append_data(out.packet, budget, true);
-        append_acks(out.packet, now, datagram_limit - packet_size(out.packet));
-        return out;
+        return !server_ && handshake_proof_ && (phase_ == Phase::Unconfirmed || proof_due_);
     }
 
-    /**
-     * Builds the next SHORT packet for this peer, prioritizing close/FIN work,
-     * PTO probes, credit updates, queued or retried DATA, and pending ACKs.
-     * Returns no packet when nothing is currently eligible to send.
-     */
-    std::optional<Outbound> Peer::prepare_short(Time now) const
+    // Both wakeup and prepare use this priority order. Only prepare builds frames.
+    std::optional<Peer::ShortPlan> Peer::plan_short(Time now) const
     {
-        Outbound out{Packet{Kind::Short, remote_id_, static_cast<Number>(next_pn_)}};
+        const bool ack_allowed = ack_only_sent_.size() < ack_budget;
         if (close_ack_ || fin_ack_)
         {
-            const auto &proof = close_ack_ ? *close_ack_ : *fin_ack_;
-            if (ack_only_sent_.size() >= ack_budget)
-                return std::nullopt;
-            out.packet.frames.emplace_back(received_.single_ack(proof.pn, proof.arrival, now));
-            return out;
+            if (ack_allowed)
+                return ShortPlan{ShortKind::TerminalAck};
+            return std::nullopt;
         }
         if (drain_deadline_ && now >= *drain_deadline_)
             return std::nullopt;
-        if (finished_ || remote_closed_)
+        const bool active = !finished_ && !remote_closed_;
+        const bool close_due = close_deadline_ && now >= close_send_at_;
+        // Simultaneous close can leave our own CLOSE awaiting an ACK.
+        if (!active)
         {
-            // A simultaneous close still permits retries of our own outstanding CLOSE.
-            if (!close_deadline_ || local_close_acked_ || now < close_send_at_ || now >= *close_deadline_)
+            if (!close_deadline_ || local_close_acked_ || !close_due || now >= *close_deadline_)
                 return std::nullopt;
         }
+
+        const auto header = short_header_size + (needs_proof() ? proof_size : 0);
+        const auto full_budget = datagram_limit - header;
         const bool paced = now >= recovery_.next_send() && recovery_.has_room();
         const auto limit = paced ? std::min(datagram_limit, recovery_.available()) : 0;
-        const auto used_with_proof = short_header_size + ((!server_ && handshake_proof_ &&
-                                                           (phase_ == Phase::Unconfirmed || proof_due_))
-                                                              ? proof_size
-                                                              : 0);
-        if (close_deadline_ && now >= close_send_at_ && limit >= used_with_proof + close_frame_size)
+        const auto budget = limit > header ? limit - header : 0;
+        if (close_due && budget >= close_frame_size)
+            return ShortPlan{ShortKind::Close};
+        if (active && fin_send_ && fin_send_->deadline && now >= fin_send_->send_at && budget >= fin_frame_size)
+            return ShortPlan{ShortKind::Fin, budget};
+
+        // A PING alone is a valid probe. No need to select in-flight copies to schedule one.
+        const auto probe = recovery_.probe_deadline();
+        if (active && probe && now >= *probe && recovery_.has_room())
         {
-            append_proof(out, now);
-            out.packet.frames.emplace_back(Close{static_cast<std::uint16_t>(close_reason_)});
-            return out;
+            const bool credit = !close_deadline_ && !covers(acknowledged_credit_, local_credit_);
+            return ShortPlan{ShortKind::Probe, full_budget, credit};
         }
-        if (!finished_ && !remote_closed_ && fin_send_ && fin_send_->deadline &&
-            now >= fin_send_->send_at && limit >= used_with_proof + fin_frame_size)
+        if (active && !close_deadline_ && budget > 0)
         {
-            append_proof(out, now);
-            out.packet.frames.emplace_back(Fin{{static_cast<Number>(sequence_[0]),
-                                               static_cast<Number>(sequence_[1])}});
-            append_acks(out.packet, now, limit - packet_size(out.packet));
+            const bool credit = credit_deadline_ && budget >= credit_frame_size &&
+                                (now >= *credit_deadline_ || total_send_usage().messages != 0);
+            const bool ping = establishment_ping_ && budget >= ping_frame_size;
+            if (credit || ping || has_data(budget))
+                return ShortPlan{ShortKind::Regular, budget, credit};
+        }
+
+        // ACKs and handshake proof can progress even with a full congestion window.
+        const auto ack = received_.deadline();
+        if (ack_allowed && ((ack && now >= *ack) || (proof_due_ && needs_proof())))
+            return ShortPlan{ShortKind::AckOnly, full_budget};
+        return std::nullopt;
+    }
+
+    Outbound Peer::prepare_short(Time now, const ShortPlan &plan) const
+    {
+        Outbound out{Packet{Kind::Short, remote_id_, static_cast<Number>(next_pn_)}};
+        auto &frames = out.packet.frames;
+        if (plan.kind == ShortKind::TerminalAck)
+        {
+            const auto &proof = close_ack_ ? *close_ack_ : *fin_ack_;
+            frames.emplace_back(received_.single_ack(proof.pn, proof.arrival, now));
             return out;
         }
 
-        // If the peer is not finished or closed, attempt to send DATA frames for each channel, respecting pacing, congestion window, and credit limits. If no eligible DATA frames are found, consider sending a PING or ACK-only packet if necessary.
-        if (!finished_ && !remote_closed_)
-            if (auto probe = prepare_probe(now))
-                return probe;
-        if (!close_deadline_ && !finished_ && !remote_closed_ && limit > used_with_proof)
+        append_proof(out, now);
+        auto budget = plan.budget;
+        if (plan.kind == ShortKind::Close)
         {
-            append_proof(out, now);
-            auto budget = limit - packet_size(out.packet);
-            if (credit_deadline_ && (now >= *credit_deadline_ || total_send_usage().messages != 0) && budget >= credit_frame_size)
+            frames.emplace_back(Close{static_cast<std::uint16_t>(close_reason_)});
+            return out;
+        }
+        if (plan.kind == ShortKind::Fin)
+        {
+            frames.emplace_back(Fin{{static_cast<Number>(sequence_[0]), static_cast<Number>(sequence_[1])}});
+            budget -= fin_frame_size;
+        }
+        if (plan.kind == ShortKind::Probe)
+        {
+            out.probe = true;
+            frames.emplace_back(Ping{});
+            budget -= ping_frame_size;
+        }
+        if (plan.include_credit)
+        {
+            frames.emplace_back(local_credit_);
+            budget -= credit_frame_size;
+        }
+        if (plan.kind == ShortKind::Regular || (out.probe && !close_deadline_))
+        {
+            append_data(out.packet, budget, out.probe);
+            if (establishment_ping_ && !eliciting(out.packet))
             {
-                out.packet.frames.emplace_back(local_credit_);
-                budget -= credit_frame_size;
-            }
-            append_data(out.packet, budget, false);
-            if (!eliciting(out.packet) && establishment_ping_ && budget >= ping_frame_size)
-            {
-                out.packet.frames.emplace_back(Ping{});
+                frames.emplace_back(Ping{});
                 budget -= ping_frame_size;
             }
-            if (eliciting(out.packet))
-            {
-                append_acks(out.packet, now, budget);
-                return out;
-            }
         }
-
-        /**
-         * ACKs and an initial/repeated handshake proof must progress even at a full congestion window.
-         */
-        out.packet.frames.clear();
-        out.carries_proof = false;
-        const bool ack_due = received_.deadline() && now >= *received_.deadline();
-        if ((!ack_due && !proof_due_) || ack_only_sent_.size() >= ack_budget)
-            return std::nullopt;
-        append_proof(out, now);
-        append_acks(out.packet, now, datagram_limit - packet_size(out.packet));
-        if (out.packet.frames.empty())
-            return std::nullopt;
+        append_acks(out.packet, now, budget);
         return out;
     }
 
@@ -421,7 +444,10 @@ namespace transport
                 return packet;
         if (phase_ == Phase::Connecting || phase_ == Phase::Accepting)
             return std::nullopt;
-        return prepare_short(now);
+        const auto plan = plan_short(now);
+        if (!plan)
+            return std::nullopt;
+        return prepare_short(now, *plan);
     }
 
     PeerSendStatistics Peer::send_statistics(Time now, bool socket_blocked) const
@@ -433,8 +459,7 @@ namespace transport
         if (!can_send())
             return stats;
 
-        const auto proof = (!server_ && handshake_proof_ && (phase_ == Phase::Unconfirmed || proof_due_))
-            ? proof_size : 0;
+        const auto proof = needs_proof() ? proof_size : 0;
         const auto header = short_header_size + proof;
         const auto window = std::min(datagram_limit, recovery_.available());
         bool eligible = false;
@@ -448,7 +473,7 @@ namespace transport
                 eligible = true;
                 // A smaller frame on the same channel can still fit an almost full window.
                 if (!fits_window && window > header)
-                    fits_window = header + frame_size(*frame) <= window ||
+                    fits_window = header + frame->encoded_size() <= window ||
                                   next_data(channel, {}, window - header).has_value();
             }
             const auto &queue = outgoing_[ch];
