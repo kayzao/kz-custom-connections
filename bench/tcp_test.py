@@ -84,7 +84,7 @@ def check_runner(binary, port=None):
     with tempfile.TemporaryDirectory() as directory:
         results = Path(directory) / "tcp.jsonl"
         command = [sys.executable, Path(__file__).with_name("run.py"), "--binary", binary,
-                   "--backend", "tcp", "--output", results, "--repeats", "1",
+                   "--backend", "tcp", "--bulk-mbps", "0", "--output", results, "--repeats", "1",
                    "--duration-ms", "175", "--warmup-ms", "50", "--grace-ms", "0",
                    "--timeout-ms", "3000", "--bulk-bytes", str(MAX_MESSAGE_SIZE),
                    "--flight-bytes", str(2 * 1024 * 1024)]

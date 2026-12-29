@@ -29,7 +29,13 @@ def metric_values(record):
         if "udp_datagrams_sent" in diag and record.get("bulk_delivered_bytes"):
             yield "offer_dgrams_per_bulk_mib", diag["udp_datagrams_sent"] * 1024**2 / record["bulk_delivered_bytes"]
     yield "p99_rtt_ms", record["rtt"]["p99_ms"]
+    for stage, stat in record.get("update_timing", {}).items():
+        yield f"{stage}_p99_ms", stat["p99_ms"]
+        yield f"{stage}_samples", stat["samples"]
     if record["updates_offered"]:
+        yield "update_echo_samples", record["rtt"]["samples"]
+        if "on_time_echoes" in record:
+            yield "update_deadline_miss_pct", 100 * (1 - record["on_time_echoes"] / record["updates_offered"])
         yield "updates_missed_pct", 100 * record["updates_missed"] / record["updates_offered"]
         yield "updates_rejected_pct", 100 * record["updates_rejected"] / record["updates_offered"]
         yield "updates_delivered_pct", 100 * record["updates_delivered"] / record["updates_offered"]
@@ -38,6 +44,7 @@ def metric_values(record):
 
 GROUP_FIELDS = ("path", "workload", "transport", "version", "revision", "build_type", "send_policy", "update_delivery",
                 "message_bytes", "small_message_bytes", "update_hz", "duration_ms", "warmup_ms",
+                "bulk_target_mbps", "load_status", "update_timing",
                 "flight_bytes", "grace_ms", "client_host", "client_bind", "server_address",
                 "server_description", "diagnostics", "sample_interval_ms", "flow", "flows")
 
@@ -55,6 +62,13 @@ def read_records(paths):
                     failures += 1
                 else:
                     records.append(record)
+    # A competing pair is comparable only if both flows sustained the target.
+    missed = {(r.get("run_id"), r["trial_id"]) for r in records
+              if r["workload"] == "competing" and r.get("bulk_target_mbps")
+              and not r.get("bulk_target_met")}
+    for r in records:
+        if (r.get("run_id"), r.get("trial_id")) in missed:
+            r["pair_off_target"] = True
     if failures:
         print(f"{failures} failed trial(s) recorded in the input", file=sys.stderr)
     return records
@@ -69,6 +83,12 @@ def trial_settings(record):
         "update_delivery": record.get("update_delivery", "unreliable_unordered"),
         "message_bytes": record["small_message_bytes"] if record["workload"] == "baseline"
         else record["bulk_message_bytes"],
+        "bulk_target_mbps": record.get("bulk_target_mbps", 0),
+        "load_status": ("baseline" if record["workload"] == "baseline" else
+                        "saturated" if not record.get("bulk_target_mbps") else
+                        "matched" if record.get("bulk_target_met") and not record.get("pair_off_target")
+                        else "off_target"),
+        "update_timing": "update_timing" in record,
         "flight_bytes": record["bulk_flight_limit_bytes"],
         "diagnostics": bool(record.get("diagnostics")),
         "sample_interval_ms": record.get("sample_interval_ms", 0),
@@ -122,7 +142,7 @@ def main():
     parser.add_argument("--plot", type=Path, help="Write one metric, with extra workload pages alongside it")
     parser.add_argument("--plots-dir", type=Path, help="Write a compact set of overview PNGs")
     parser.add_argument("--detail-plots-dir", type=Path, help="Write every metric and workload panel")
-    parser.add_argument("--metric", default="goodput_mbps")
+    parser.add_argument("--metric", default="p99_rtt_ms")
     args = parser.parse_args()
     records = read_records(args.input)
     rows = summarize(records)
@@ -137,7 +157,8 @@ def main():
         print(f"{r['transport']:8} {r['workload']:9} {r['message_bytes']:>6} B  flow {r['flow']}/{r['flows']}  "
               f"{r['metric']:23} {r['median']:9.3f}  [{r['minimum']:.3f}, {r['maximum']:.3f}]"
               f"  n={r['trials']}  cap={r['flight_bytes'] / 1024:g} KiB  "
-              f"rate={r['update_hz']} Hz  {r['path']}")
+              f"rate={r['update_hz']} Hz  {r['update_delivery']}  {r['load_status']} "
+              f"target={r['bulk_target_mbps']} Mbps  timing={r['update_timing']}  {r['path']}")
     if args.plot:
         selected = [row for row in rows if row["metric"] == args.metric]
         if not selected:

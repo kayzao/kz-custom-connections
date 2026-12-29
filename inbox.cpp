@@ -81,6 +81,13 @@ namespace transport
 
     bool Inbox::push_unreliable(Delivery delivery)
     {
+#ifdef BENCH_UPDATE_TRACE
+        if (update_trace::observer)
+        {
+            delivery.received = update_trace::received;
+            delivery.ready = std::chrono::steady_clock::now();
+        }
+#endif
         const bool sequenced = delivery.channel == Channel::UnreliableSequenced;
         if (sequenced && pending_sequenced_)
         {

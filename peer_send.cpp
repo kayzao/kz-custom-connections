@@ -295,6 +295,10 @@ namespace transport
         }
         if (numbered(data.channel))
             ++sequence_[index(data.channel)];
+#ifdef BENCH_UPDATE_TRACE
+        if (update_trace::observer)
+            update_trace::observer->submitted(local_id_, data.payload, outgoing_[index(data.channel)].front().queued_at, now);
+#endif
         unreliable_send_usage_.release(data.payload.size());
         outgoing_[index(data.channel)].pop_front();
     }

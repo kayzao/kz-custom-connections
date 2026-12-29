@@ -18,6 +18,26 @@ struct Message
     std::span<const std::uint8_t> body;
 };
 
+// BEGIN flags are acknowledged in READY so old servers cannot silently
+// return unordered echoes for a sequenced trial.
+constexpr unsigned paired_flag = 1;
+constexpr unsigned sequenced_flag = 2;
+constexpr unsigned timing_flag = 4;
+
+struct TimingStat
+{
+    std::uint64_t samples = 0;
+    std::uint64_t p99_ns = 0;
+};
+
+struct TimingSummary
+{
+    TimingStat send_call;
+    TimingStat queue_to_socket;
+    TimingStat receive_to_ready;
+    TimingStat ready_to_delivery;
+};
+
 struct Report
 {
     std::uint64_t bulk_count = 0;
@@ -27,6 +47,7 @@ struct Report
     std::uint64_t update_bytes = 0;
     std::uint64_t echoes_rejected = 0;
     std::uint64_t bulk_span_us = 0;
+    std::optional<TimingSummary> timing;
 };
 
 std::optional<Message> decode(std::span<const std::uint8_t> bytes);

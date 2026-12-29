@@ -127,6 +127,10 @@ namespace
                     return std::nullopt;
                 socket_error("recvmsg");
             }
+#ifdef BENCH_UPDATE_TRACE
+            if (update_trace::observer)
+                update_trace::received = Clock::now();
+#endif
             Datagram datagram{ipv4(address), std::nullopt};
             if (!(message.msg_flags & MSG_TRUNC) && address.sin_family == AF_INET)
                 datagram.packet = decode({buffer.data(), static_cast<std::size_t>(count)});
@@ -513,6 +517,10 @@ private:
             if (auto data = entry.peer.take_delivery(now))
             {
                 event_cursor_ = cid;
+#ifdef BENCH_UPDATE_TRACE
+                if (update_trace::observer && !reliable(data->channel))
+                    update_trace::observer->delivered(cid, data->payload, data->received, data->ready, Clock::now());
+#endif
                 return MessageReceived{handle, data->channel, data->packet_number, std::move(data->payload)};
             }
             if (entry.peer.take_input_closed())

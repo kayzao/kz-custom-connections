@@ -19,7 +19,7 @@ using Clock = std::chrono::steady_clock;
 using Milliseconds = std::chrono::milliseconds;
 using namespace std::chrono_literals;
 
-enum class Delivery { ReliableOrdered, UnreliableUnordered };
+enum class Delivery { ReliableOrdered, UnreliableUnordered, UnreliableSequenced };
 enum class EventType { Connected, Message, Disconnected };
 
 struct Event
