@@ -22,18 +22,19 @@ using namespace std::chrono_literals;
 enum class Delivery { ReliableOrdered, UnreliableUnordered, UnreliableSequenced };
 enum class EventType { Connected, Message, Disconnected };
 
+struct Address
+{
+    std::string ip;
+    std::uint16_t port;
+};
+
 struct Event
 {
     EventType type;
     PeerId peer;
     Bytes bytes{};
     std::string reason{};
-};
-
-struct Address
-{
-    std::string ip;
-    std::uint16_t port;
+    std::optional<Address> remote{};
 };
 
 struct TransportInfo
@@ -70,10 +71,18 @@ public:
     virtual PeerSendStatistics diagnostics(PeerId) { return {}; }
 };
 
+class TcpTransport : public Transport
+{
+public:
+    virtual PeerId connect_peer(const Address &remote) = 0;
+    virtual void finish(PeerId peer) = 0;
+};
+
 std::unique_ptr<Transport> make_transport(std::string_view backend, const Address &local, bool server,
                                           const TlsFiles &tls);
 std::unique_ptr<Transport> make_custom(const Address &local, bool server);
 std::unique_ptr<Transport> make_tcp(const Address &local, bool server);
+std::unique_ptr<TcpTransport> make_tcp(const Address &local, bool server, std::size_t minimum_frame_size);
 std::unique_ptr<Transport> make_enet(const Address &local, bool server);
 std::unique_ptr<Transport> make_gns(const Address &local, bool server);
 std::unique_ptr<Transport> make_quic(const Address &local, bool server, const TlsFiles &tls);
