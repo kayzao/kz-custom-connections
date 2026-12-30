@@ -2,18 +2,34 @@
 """Run paired benchmark trials. The C++ clients own the workload clock."""
 
 import argparse
+import errno
 import json
+import os
 from pathlib import Path
 import select
 import socket
 import subprocess
 import sys
+import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from tempfile import TemporaryFile
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKLOADS = ("baseline", "bulk", "mixed", "competing")
+RETRY_DELAY_SECONDS = 2
+# TCP can fail directly in connect() or report SO_ERROR through a disconnect
+# event. Match the OS's ETIMEDOUT message and the spellings in saved logs.
+TCP_CONNECT_TIMEOUTS = {
+    prefix + reason
+    for prefix in ("TCP connect: ", "connection failed: TCP connect: ")
+    for reason in (os.strerror(errno.ETIMEDOUT), "Operation timed out", "Connection timed out")
+}
+
+
+class TrialTimeout(RuntimeError):
+    """A client or server exceeded a benchmark deadline."""
 
 
 def checkout():
@@ -45,7 +61,9 @@ def server(args, backend):
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
         try:
             readable, _, _ = select.select([proc.stdout], [], [], 15)
-            ready = proc.stdout.readline().split() if readable else []
+            if not readable:
+                raise TrialTimeout(f"{backend} server did not become ready within 15 seconds")
+            ready = proc.stdout.readline().split()
             if len(ready) != 4 or ready[:2] != ["READY", backend]:
                 raise RuntimeError(f"{backend} server failed to start")
             if backend == "tcp":
@@ -103,15 +121,42 @@ def client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes
 @contextmanager
 def clients(commands):
     processes = []
-    try:
-        for command in commands:
-            processes.append(subprocess.Popen(command, stdout=subprocess.PIPE, text=True))
-        yield processes
-    finally:
-        for proc in processes:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+    with ExitStack() as files:
+        try:
+            for command in commands:
+                # Keep diagnostics from blocking while the runner waits for the other flow.
+                stderr = files.enter_context(TemporaryFile(mode="w+t", encoding="utf-8", errors="replace"))
+                proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, text=True)
+                processes.append((proc, stderr))
+            yield processes
+        finally:
+            for proc, _ in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                proc.stdout.close()
+            for _, stderr in processes:
+                stderr.seek(0)
+                for line in stderr:
+                    sys.stderr.write(line)
+
+
+def client_failure(backend, workload, flow, returncode, stderr):
+    message = f"{backend} {workload} flow {flow} exited with status {returncode}"
+    prefix = "transport_bench: "
+    diagnostics = [line[len(prefix):] for line in stderr.splitlines() if line.startswith(prefix)]
+    if diagnostics:
+        detail = diagnostics[-1]
+        message += f": {detail}"
+        if detail in TCP_CONNECT_TIMEOUTS or detail.startswith(
+            ("timed out connecting", "timed out waiting for ")
+        ) or detail in (
+            "connection failed: Timed out attempting to connect",
+            "connection failed: handshake timed out",
+            "connection ended: reliable delivery timed out",
+        ):
+            raise TrialTimeout(message)
+    raise RuntimeError(message)
 
 
 def run_trial(args, backend, workload, bulk_bytes, flight_bytes, update_hz, label, target, mode):
@@ -123,12 +168,33 @@ def run_trial(args, backend, workload, bulk_bytes, flight_bytes, update_hz, labe
         timeout = (args.duration_ms + args.warmup_ms + 8 * args.timeout_ms) / 1000 + 5
         with clients(commands) as processes:
             records = []
-            for proc in processes:
-                output, _ = proc.communicate(timeout=timeout)
+            for flow, (proc, stderr) in enumerate(processes, 1):
+                try:
+                    output, _ = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired as error:
+                    raise TrialTimeout(f"{backend} {workload} flow {flow} exceeded the process timeout") from error
                 if proc.returncode:
-                    raise RuntimeError(f"{backend} {workload} client exited with status {proc.returncode}")
+                    stderr.seek(0)
+                    client_failure(backend, workload, flow, proc.returncode, stderr.read())
                 records.append(json.loads(output))
     return records
+
+
+def run_attempts(args, backend, workload, size, cap, rate, label, target, mode, attempts):
+    for attempt in range(1, args.timeout_retries + 2):
+        try:
+            records = run_trial(args, backend, workload, size, cap, rate, label, target, mode)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            timed_out = isinstance(error, TrialTimeout)
+            attempts.append(dict(attempt=attempt, status="timeout" if timed_out else "failed", error=str(error)))
+            if not timed_out or attempt > args.timeout_retries:
+                raise
+            print(f"{label}: attempt {attempt} timed out ({error}), retrying in {RETRY_DELAY_SECONDS}s",
+                  file=sys.stderr, flush=True)
+            time.sleep(RETRY_DELAY_SECONDS)
+        else:
+            attempts.append(dict(attempt=attempt, status="ok"))
+            return records
 
 
 def parse():
@@ -141,6 +207,8 @@ def parse():
     parser.add_argument("--duration-ms", type=int, default=3000)
     parser.add_argument("--warmup-ms", type=int, default=1000)
     parser.add_argument("--timeout-ms", type=int, default=15000)
+    parser.add_argument("--timeout-retries", type=int, default=0,
+                        help="Additional attempts after a timeout, with 2 seconds between attempts")
     parser.add_argument("--grace-ms", type=int, default=500)
     parser.add_argument("--small-bytes", type=int, default=64)
     parser.add_argument("--bulk-bytes", action="append", type=int, help="Repeat for a message size sweep")
@@ -164,6 +232,8 @@ def parse():
     parser.add_argument("--quic-key", help="PEM key for a local QUIC server")
     parser.add_argument("--quic-trust", help="PEM trust file for QUIC clients")
     args = parser.parse_args()
+    if args.timeout_retries < 0:
+        parser.error("--timeout-retries must be nonnegative")
     if args.sample_ms and not 50 <= args.sample_ms <= args.duration_ms:
         parser.error("--sample-ms must be zero or between 50 and --duration-ms")
     args.backend = args.backend or ["custom"]
@@ -237,8 +307,9 @@ def main():
                 order = variants[offset:] + variants[:offset]
                 for backend, mode in order:
                     label = f"{run_id}/{backend}/{mode or 'native'}/{workload}/{size}/{cap}/{rate}/{target}/{repeat + 1}"
+                    attempts = []
                     try:
-                        records = run_trial(args, backend, workload, size, cap, rate, label, target, mode)
+                        records = run_attempts(args, backend, workload, size, cap, rate, label, target, mode, attempts)
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                         failures += 1
                         failure = dict(schema=1, status="failed", run_id=run_id, trial_id=label,
@@ -247,6 +318,8 @@ def main():
                                        bulk_flight_limit_bytes=cap, update_hz=rate,
                                        bulk_target_mbps=target, update_mode=mode,
                                        error=str(error), runner_checkout=source)
+                        if args.timeout_retries:
+                            failure["attempts"] = attempts
                         output.write(json.dumps(failure, allow_nan=False) + "\n")
                         output.flush()
                         print(f"{label}: {error}", file=sys.stderr)
@@ -260,6 +333,8 @@ def main():
                                       server_description=args.server_description or
                                       ("remote" if backend in args.remote else "same host and binary"),
                                       artifacts=args.artifact)
+                        if args.timeout_retries:
+                            record["attempts"] = attempts
                         output.write(json.dumps(record, allow_nan=False) + "\n")
                     output.flush()
                     print(f"{backend} {mode or 'native'} target={target} {workload} {size} B cap={cap} update_hz={rate} trial {repeat + 1}: {len(records)} flow(s)",

@@ -51,6 +51,7 @@ GROUP_FIELDS = ("path", "workload", "transport", "version", "revision", "build_t
 
 def read_records(paths):
     failures = 0
+    timeout_counts = {}
     records = []
     for path in paths:
         with path.open(encoding="utf-8") as source:
@@ -58,6 +59,10 @@ def read_records(paths):
                 if not line.strip():
                     continue
                 record = json.loads(line)
+                timeouts = sum(attempt["status"] == "timeout" for attempt in record.get("attempts", []))
+                if timeouts:
+                    # Both competing flows carry the same attempted-trial history.
+                    timeout_counts[record["trial_id"]] = (timeouts, record.get("status") == "ok")
                 if record.get("status") == "failed":
                     failures += 1
                 else:
@@ -71,6 +76,11 @@ def read_records(paths):
             r["pair_off_target"] = True
     if failures:
         print(f"{failures} failed trial(s) recorded in the input", file=sys.stderr)
+    if timeout_counts:
+        total = sum(count for count, _ in timeout_counts.values())
+        recovered = sum(ok for _, ok in timeout_counts.values())
+        print(f"{total} timeout attempt(s) across {len(timeout_counts)} trial(s), "
+              f"{recovered} recovered on retry", file=sys.stderr)
     return records
 
 

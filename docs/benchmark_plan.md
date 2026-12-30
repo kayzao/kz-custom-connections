@@ -151,6 +151,14 @@ between repetitions. Pass `--bulk-bytes` more than once to sweep message
 sizes. Failed trials are recorded separately in JSONL and the runner returns
 a nonzero exit status after completing the matrix.
 
+Add `--timeout-retries 2` to allow up to two additional attempts after a
+server readiness, connection, or trial timeout. The runner waits two seconds
+before retrying and restarts both clients for a competing trial. Retries are
+off by default. A trial that completes with low goodput or missing echoes
+keeps its measurements. When retries are enabled, each result includes an
+`attempts` history under the original trial ID. The report counts recovered
+timeouts once per trial, including two-flow trials.
+
 ## Mixed latency runs
 
 ```sh
