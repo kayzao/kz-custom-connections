@@ -8,6 +8,7 @@ namespace
 {
 constexpr auto integer_bytes = sizeof(std::uint64_t);
 constexpr auto report_size = 7 * integer_bytes;
+constexpr auto timing_size = 8 * integer_bytes;
 constexpr auto sequence_offset = 1 + integer_bytes;
 
 void write_integer(std::span<std::uint8_t> bytes, std::uint64_t value)
@@ -65,7 +66,7 @@ void set_sequence(Bytes &bytes, std::uint64_t sequence)
 
 Bytes make_report(std::uint64_t phase, const Report &report)
 {
-    auto result = make_message(Kind::Report, phase, 0, header_size + report_size);
+    auto result = make_message(Kind::Report, phase, 0, header_size + report_size + (report.timing ? timing_size : 0));
     auto body = std::span(result).subspan(header_size);
     for (const auto value : {report.bulk_count, report.bulk_bytes, report.pings, report.updates,
                              report.update_bytes, report.echoes_rejected, report.bulk_span_us})
@@ -73,19 +74,35 @@ Bytes make_report(std::uint64_t phase, const Report &report)
         write_integer(body, value);
         body = body.subspan(integer_bytes);
     }
+    if (report.timing)
+    {
+        const auto &t = *report.timing;
+        for (auto stat : {t.send_call, t.queue_to_socket, t.receive_to_ready, t.ready_to_delivery})
+        {
+            write_integer(body, stat.samples);
+            write_integer(body.subspan(integer_bytes), stat.p99_ns);
+            body = body.subspan(2 * integer_bytes);
+        }
+    }
     return result;
 }
 
 Report read_report(const Message &message)
 {
     auto body = message.body;
-    if (body.size() != report_size)
+    if (body.size() != report_size && body.size() != report_size + timing_size)
         throw std::runtime_error("invalid benchmark report");
     const auto read = [&] {
         const auto value = read_integer(body);
         body = body.subspan(integer_bytes);
         return value;
     };
-    return {read(), read(), read(), read(), read(), read(), read()};
+    Report report{read(), read(), read(), read(), read(), read(), read(), std::nullopt};
+    if (!body.empty())
+    {
+        const auto stat = [&] { return TimingStat{read(), read()}; };
+        report.timing = TimingSummary{stat(), stat(), stat(), stat()};
+    }
+    return report;
 }
 }

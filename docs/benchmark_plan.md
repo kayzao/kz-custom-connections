@@ -4,6 +4,25 @@ The benchmark compares application delivery under the same offered workload.
 Results describe the selected library, build, transport settings, hosts, and
 path. They combine protocol design and implementation costs.
 
+## Priorities for future runs
+
+Use **p99 update echo RTT under mixed traffic at 60 Hz** as the primary
+metric. Report reliable bulk goodput alongside it for each message size and
+flight cap. Compare at similar delivered bulk rates as well as at saturation.
+Keep higher update rates for targeted experiments.
+
+Run the custom transport twice per mixed or competing configuration, once
+with `UnreliableUnordered` (unsequenced) and once with `UnreliableSequenced`.
+Use the same mode for updates and echoes. Label and summarize the modes
+separately. The runner selects both by default. The client requests the mode
+at phase start and the server confirms it. Rebuild both endpoints together.
+See [the latency experiment plan](latency_experiments.md) for the
+transport experiments and their measurement order.
+
+Report delivery fraction, echo sample count, scheduler misses and queue
+refusals beside p99. For sequenced traffic, track superseded snapshots
+separately where observable. A missing echo alone cannot identify the cause.
+
 ## Design and implementation
 
 The harness lives in `bench/`. Run it in this repository so each result can
@@ -25,7 +44,7 @@ Builds with different dependency versions belong in separate result groups.
 
 | Transport | Bulk and control | Periodic updates and echoes | Other comparison details |
 |---|---|---|---|
-| Custom | `ReliableOrdered` | `UnreliableUnordered` | Plaintext direct UDP, 1,200-byte UDP payload cap, byte-offset slices of reliable messages, and multiple frames per channel per packet. |
+| Custom | `ReliableOrdered` | `UnreliableUnordered` or `UnreliableSequenced` | Plaintext direct UDP, 1,200-byte UDP payload cap, byte-offset slices of reliable messages, and update-first packing. The send policy records the configured congestion-window reserve. |
 | TCP | One reliable ordered stream with a four-byte big-endian message length prefix | Reliable ordered on the same stream as bulk and control messages | Plaintext IPv4, `TCP_NODELAY` at both endpoints, a 1 MiB adapter send queue per peer, and OS socket buffer and congestion-control defaults. |
 | ENet | Reliable on channel 0 | Unsequenced on channel 1 | Plaintext direct UDP, native fragmentation, command batching, and unreliable throttling. |
 | GameNetworkingSockets | Reliable messages on lane 0 | Unreliable messages on lane 1 | Encrypted direct IP, two equally weighted lanes, native segmentation, and Nagle disabled. |
@@ -132,6 +151,48 @@ between repetitions. Pass `--bulk-bytes` more than once to sweep message
 sizes. Failed trials are recorded separately in JSONL and the runner returns
 a nonzero exit status after completing the matrix.
 
+## Mixed latency runs
+
+```sh
+python3 bench/run.py --binary build/bench/bench/transport_bench \
+  --workload mixed --bulk-bytes 4096 --duration-ms 10000 --repeats 10 \
+  --output output/bench/mixed.jsonl
+python3 bench/run.py --binary build/bench/bench/transport_bench \
+  --workload mixed --bulk-bytes 4096 --duration-ms 10000 --repeats 10 \
+  --update-timing --output output/bench/mixed-timing.jsonl
+python3 bench/report.py output/bench/mixed.jsonl output/bench/mixed-timing.jsonl \
+  --csv output/bench/mixed.csv --plots-dir output/bench/mixed-plots
+```
+
+The runner defaults to 60 Hz and 64-byte updates. Use `--update-mode unordered`
+or `--update-mode sequenced` to restrict custom trials. Baseline and bulk-only
+runs have no periodic updates. Direct C++ clients run a single configuration,
+defaulting to unordered custom updates and uncapped bulk.
+
+- **Bulk load.** The Python runner defaults to `--bulk-mbps 0 --bulk-mbps 20`
+  for every workload with bulk. Zero offers as fast as the flight limit and
+  adapter allow. Positive integers pace admitted application bytes per flow.
+  The clock allows up to 4 ms of catch-up after a late poll. A paced trial
+  qualifies as matched only when receiver goodput and bytes admitted per
+  offer window both fall within 5% of the target. Off-target results remain
+  separate, including both members of a competing pair if either misses.
+  Choose a shared rate below the slowest measured capacity and repeat the
+  same targets on all backends. Report misses, including off-target repeats.
+- **Update deadlines.** An echo is on time if the client handles it by the
+  next scheduled update. The deadline miss percentage includes missed offers,
+  refusals, absent echoes and late echoes. The ordinary RTT starts at the
+  offer attempt and counts only observed echoes.
+- **Timing pass.** `--update-timing` records per-stage sample counts and
+  nearest-rank p99 in milliseconds for mixed and competing traffic. All
+  adapters measure scheduler lag for admitted offers, scheduled time to echo,
+  and successful client and server send-call duration. For custom updates
+  and echoes, the benchmark additionally measures local queue entry to socket
+  submission, successful recvmsg to inbox admission, and inbox admission
+  to endpoint delivery. Receive samples cover delivered messages. Each
+  duration uses one host's monotonic clock. Stages can overlap and their
+  p99s cannot be summed. Compare timed runs separately from ordinary runs.
+  The benchmark hooks are absent from the production transport library.
+
 ## Generate PNG reports
 
 Install Matplotlib in your Python environment to generate figures. You can
@@ -183,7 +244,7 @@ python3 bench/run.py --binary build/bench-datagram/bench/transport_bench \
 # Measure the latency and goodput tradeoff under two concurrent clients.
 python3 bench/run.py --binary build/bench-datagram/bench/transport_bench \
   --workload competing --bulk-bytes 1024 \
-  --flight-bytes 65536 --flight-bytes 262144 --update-hz 60 --update-hz 120 \
+  --flight-bytes 65536 --flight-bytes 262144 --update-hz 60 \
   --repeats 3 --diagnostics --output output/bench/load-sweep.jsonl
 ```
 

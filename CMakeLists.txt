@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(custom_connections LANGUAGES CXX)
 
+set(UPDATE_RESERVE_BYTES 256 CACHE STRING "Congestion window bytes held back from reliable traffic")
+if(NOT UPDATE_RESERVE_BYTES MATCHES "^(0|[1-9][0-9]*)$" OR UPDATE_RESERVE_BYTES GREATER 1200)
+    message(FATAL_ERROR "UPDATE_RESERVE_BYTES must be an integer from 0 through 1200")
+endif()
+
 add_library(udp_transport STATIC
     packet.cpp
     inbox.cpp
@@ -10,6 +15,7 @@ add_library(udp_transport STATIC
     peer_send.cpp
     connection.cpp
 )
+target_compile_definitions(udp_transport PUBLIC TRANSPORT_UPDATE_RESERVE_BYTES=${UPDATE_RESERVE_BYTES})
 target_compile_features(udp_transport PUBLIC cxx_std_20)
 target_include_directories(udp_transport PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -39,4 +45,9 @@ endif()
 option(BUILD_BENCHMARKS "Build the transport benchmark harness" OFF)
 if(BUILD_BENCHMARKS)
     add_subdirectory(bench)
+endif()
+
+set(CUBE2_SOURCE_DIR "" CACHE PATH "Cube 2: Sauerbraten checkout for the optional transport comparison")
+if(CUBE2_SOURCE_DIR)
+    add_subdirectory(cube2)
 endif()

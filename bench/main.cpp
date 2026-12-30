@@ -119,6 +119,19 @@ Options parse(int argc, char **argv)
         s.bulk_bytes = args.number("--bulk-bytes", s.bulk_bytes, header_size, max_message_size);
         s.flight_bytes = args.number("--flight-bytes", s.flight_bytes, s.bulk_bytes, 64 * 1024 * 1024);
         s.update_hz = args.number("--update-hz", s.update_hz, 1, 1000);
+        s.bulk_mbps = args.number("--bulk-mbps", 0, 0, 100000);
+        const bool updates = s.workload == Workload::Mixed || s.workload == Workload::Competing;
+        if (updates && options.backend == "custom")
+        {
+            const auto mode = args.take("--update-mode", "unordered");
+            if (mode != "unordered" && mode != "sequenced")
+                throw std::invalid_argument("expected unordered or sequenced");
+            s.sequenced = mode == "sequenced";
+        }
+        if (updates)
+            s.timing = args.number("--update-timing", 0, 0, 1) == 1;
+        if (s.workload == Workload::Baseline && s.bulk_mbps)
+            throw std::invalid_argument("baseline has no bulk traffic");
         s.sample_interval = Milliseconds{args.number("--sample-ms", 0, 0, 3'600'000)};
         if (s.sample_interval != 0ms && s.sample_interval < 50ms)
             throw std::invalid_argument("--sample-ms must be zero or at least 50");
@@ -185,7 +198,8 @@ void print_result(const Options &o, TransportInfo info, Result &r, std::string_v
               << ",\"batching\":" << quote(info.batching)
               << ",\"send_policy\":" << quote(info.send_policy)
               << ",\"update_delivery\":" << quote(info.update_delivery == Delivery::ReliableOrdered ?
-                    "reliable_ordered" : "unreliable_unordered")
+                    "reliable_ordered" : s.sequenced ? "unreliable_sequenced" : "unreliable_unordered")
+              << ",\"bulk_target_mbps\":" << s.bulk_mbps
               << ",\"started_utc\":" << quote(started)
               << ",\"client_host\":" << quote(host.nodename)
               << ",\"client_os\":" << quote(std::string(host.sysname) + " " + host.release)
@@ -220,9 +234,22 @@ void print_result(const Options &o, TransportInfo info, Result &r, std::string_v
               << ",\"bulk_receiver_span_us\":" << delivered.bulk_span_us
               << ",\"bulk_goodput_mbps\":";
     if (delivered.bulk_span_us > 0 && delivered.bulk_count > 1)
-        std::cout << (delivered.bulk_bytes - s.bulk_bytes) * 8.0 / delivered.bulk_span_us;
+    {
+        const double goodput = (delivered.bulk_bytes - s.bulk_bytes) * 8.0 / delivered.bulk_span_us;
+        std::cout << goodput;
+        if (s.bulk_mbps)
+        {
+            const double admitted = delivered.bulk_bytes * 8.0 / (1000 * s.duration.count());
+            const auto matched = [&](double rate) { return std::abs(rate / s.bulk_mbps - 1) <= 0.05; };
+            std::cout << ",\"bulk_target_met\":" << (matched(goodput) && matched(admitted));
+        }
+    }
     else
+    {
         std::cout << "null";
+        if (s.bulk_mbps)
+            std::cout << ",\"bulk_target_met\":false";
+    }
     std::cout << ",\"pings_queued\":" << r.pings_queued
               << ",\"pings_queued_bytes\":" << r.pings_queued * s.small_bytes
               << ",\"pings_delivered\":" << delivered.pings
@@ -242,6 +269,40 @@ void print_result(const Options &o, TransportInfo info, Result &r, std::string_v
               << ",\"p50_ms\":" << percentile(r.rtt_ms, 0.50)
               << ",\"p95_ms\":" << percentile(r.rtt_ms, 0.95)
               << ",\"p99_ms\":" << percentile(r.rtt_ms, 0.99) << "}";
+    std::cout << ",\"on_time_echoes\":" << r.on_time_echoes;
+    if (s.timing)
+    {
+        std::cout << ",\"update_timing\":{";
+        bool first = true;
+        auto emit = [&](const char *key, TimingStat stat)
+        {
+            if (!first)
+                std::cout << ',';
+            first = false;
+            std::cout << quote(key) << ":{\"samples\":" << stat.samples << ",\"p99_ms\":";
+            if (stat.samples)
+                std::cout << stat.p99_ns / 1e6;
+            else
+                std::cout << "null";
+            std::cout << '}';
+        };
+        emit("schedule_lag", r.schedule_lag);
+        emit("scheduled_rtt", r.scheduled_rtt);
+        const auto &client = r.client_timing;
+        const auto &server = *delivered.timing;
+        emit("client_send_call", client.send_call);
+        emit("server_send_call", server.send_call);
+        if (o.backend == "custom")
+        {
+            emit("client_queue_to_socket", client.queue_to_socket);
+            emit("server_receive_to_ready", server.receive_to_ready);
+            emit("server_ready_to_delivery", server.ready_to_delivery);
+            emit("server_queue_to_socket", server.queue_to_socket);
+            emit("client_receive_to_ready", client.receive_to_ready);
+            emit("client_ready_to_delivery", client.ready_to_delivery);
+        }
+        std::cout << '}';
+    }
     if (s.sample_interval > 0ms)
     {
         std::cout << ",\"sample_interval_ms\":" << s.sample_interval.count() << ",\"samples\":[";
@@ -295,6 +356,7 @@ int main(int argc, char **argv)
                      "  [--workload baseline|bulk|mixed|competing] [--duration-ms N] [--warmup-ms N]\n"
                      "  [--timeout-ms N] [--grace-ms N] [--small-bytes N] [--bulk-bytes N]\n"
                      "  [--flight-bytes N] [--update-hz N] [--diagnostics 0|1] [--sample-ms N]\n"
+                     "  [--bulk-mbps N] [--update-mode unordered|sequenced] [--update-timing 0|1]\n"
                      "  QUIC TLS options: server --cert PEM --key PEM, client --trust PEM\n";
         return argc < 2 ? 2 : 0;
     }

@@ -1,6 +1,6 @@
 # Current UDP transport reference
 
-This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **5**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
+This repository implements a C++20, message-oriented transport over IPv4 UDP. The current wire version is **6**. One endpoint owns one UDP socket and can service multiple peers. Each peer has four fixed delivery channels, independent send and receive state, and timers driven by the application. The wire exchange is plaintext and unauthenticated, so the intended environment is loopback or a controlled LAN.
 
 - [Wire format](#wire-format)
 - [Endpoint and handshake](#endpoint-and-handshake)
@@ -26,7 +26,7 @@ The OS supplies the IPv4 and UDP headers. All multibyte fields in the UDP payloa
 ```text
 bit        7 6 | 5 4  | 3 2 1 0
 meaning    PN  | kind | reserved
-v5 value   1 0 | k k  | 0 0 0 0
+v6 value   1 0 | k k  | 0 0 0 0
 ```
 
 | Kind bits | Prefix | Code | Header | Legal contents |
@@ -43,11 +43,11 @@ Each sender starts its own 32-bit packet number (PN) space at zero for a connect
 ```text
 CONNECT · 30 bytes
 offset  0    1    2              6           10     14               28
-        [80][05][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
+        [80][06][dst CID = 0:4][src CID:4][PN:4][parameters:14][token len = 0:2]
 
 CONNECT_ACCEPT · 42 bytes with the emitted one-range ACK
 offset  0    1    2           6           10     14               28
-        [90][05][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
+        [90][06][dst CID:4][src CID:4][PN:4][parameters:14][ACK frame:14]
 
 SHORT · 9-byte header plus frames
 offset  0    1           5      9
@@ -197,7 +197,11 @@ Reliable admission also checks a 512 KiB limit on payload bytes waiting for thei
 
 A full local queue yields `false`. Wire submission also depends on packet space, congestion, pacing, and any required receiver credit. Invalid channel, invalid size, unknown handle and invalid peer state are errors.
 
-The scheduler rotates among peers and among channel starting positions. It gives each channel a turn per pass and repeats while a pass adds a frame. Within each channel it considers eligible retransmissions before new data. It can fill leftover space with a slice of the next reliable message. A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
+Peers rotate through send opportunities. After required control frames, a due ACK can claim one range before application traffic. The first fitting unreliable update has priority, followed by fitting reliable retries across both channels, fresh reliable data and additional updates in leftover space. Only PTO probes may then repeat outstanding data. Each class rotates its starting channel after successful submission. If an update leaves pending reliable work without a turn or an intact retry still waiting, the next packet gives a fitting reliable frame first choice.
+
+Bulk is limited to the available congestion window minus a persistent update reserve (256 bytes by default). The bulk allowance includes the header, proof, preceding control and any piggybacked ACK bytes. In mixed packets only the encoded update frames can draw on the additional room for application data. The full datagram counts toward bytes in flight. Pacing and the packet ledger still apply. Configure with `-DUPDATE_RESERVE_BYTES=0` for the priority-only control, or choose a value up to 1,200 bytes. Even the minimum window can carry an intact retry after the flight drains.
+
+A new reliable message must pass the remote byte and slot grants as well as the per-channel reliable sequence span. The packet also needs room under the datagram budget, pacing deadline, congestion window and sent-ledger cap. ACK-only and probe packets have separate rules described below.
 
 `prepare()` is a snapshot of what could be sent now. A successful `sendto()` commits the PN, SEQ and new reliable credit. Reliable payload moves to `ReliableSend` and stays there until acknowledged or the peer fails. Unreliable payload leaves the send queue on submission. This separation avoids consuming IDs or credit when the shared nonblocking socket cannot send.
 
@@ -220,7 +224,7 @@ A datagram need not be the next PN to be received. The socket can take input whe
 | 0, reliable ordered | Buffer messages ahead of a gap and release consecutive SEQs in order. | Commands whose meaning depends on earlier commands. |
 | 1, reliable unordered | Make a new SEQ ready immediately and track it in a deduplication bitmap. | Independent work that must arrive without waiting on an earlier message. |
 | 2, unreliable unordered | No message SEQ. Deliver accepted packets' messages as they arrive if there is queue space. | Independent, disposable events. PN history deduplicates repeated datagrams. |
-| 3, unreliable sequenced | Deliver only a SEQ newer than the last one queued for the app. | Replaceable updates where an older arrival would overwrite newer state. |
+| 3, unreliable sequenced | Ignore stale or duplicate sequences. A newer update replaces the unread snapshot in its existing queue position, even when the unreliable queue is full. | Replaceable updates where an older arrival would overwrite newer state. |
 
 Each reliable channel uses a 4,096-position sequence window relative to its first missing SEQ. A sender checks its span against the oldest unacknowledged SEQ on that channel. The receiver can use bounded circular storage or a bitmap because it rejects SEQs beyond the supported span. The unreliable inbox has its own 256-message maximum, preserving the slots promised to reliable traffic.
 
@@ -250,7 +254,7 @@ sequenceDiagram
 
 Loss detection requires evidence of a later acknowledged PN. A still-outstanding older packet is lost when either its distance from the largest ACKed PN is at least 3 or its age reaches `max(1 ms, 9/8 × max(latest_RTT, smoothed_RTT))`. The time rule can fire on a timer after the later ACK. This tolerates some reordering while allowing a gap to be recovered without waiting indefinitely. The sender reschedules relevant reliable messages and unconfirmed credit. A retransmission uses a fresh PN, and the lost unreliable event in the diagram is not resent. Retained lost entries can still match a late ACK and complete the reliable message, without releasing flight bytes twice. Retired transmission records are bounded by 4,096 entries and a 30-second lifetime. The persistent congestion check can cross recorded, unacknowledged ACK-only packet numbers. An acknowledged packet or an unknown gap breaks the loss span.
 
-A **probe** is a SHORT built when the probe timeout (PTO) expires with ACK-eliciting traffic outstanding and no threshold-loss deadline. It always contains PING. PING makes the receiver promptly report retained receive ranges, so it can recover ACK feedback even when ordinary ACKs vanished. The probe attaches handshake proof if needed and can carry an outstanding credit update. It then uses the same rotating packer as normal sends, first considering eligible data and then trying copies of still outstanding reliable data in the remaining space. A maximum-size message may fit with proof alone but fail to fit once the mandatory PING is included. That message remains eligible for later recovery. `Outbound::probe` is local metadata. PING also serves ordinary establishment, so a PING frame does not imply that its sender's PTO fired.
+A **probe** is a SHORT built when the probe timeout (PTO) expires with ACK-eliciting traffic outstanding and no threshold-loss deadline. It always contains PING. PING makes the receiver promptly report retained receive ranges, so it can recover ACK feedback even when ordinary ACKs vanished. The probe attaches handshake proof if needed and can carry an outstanding credit update. It then uses the same priority packer as normal sends, first considering eligible data and then trying copies of still outstanding reliable data in the remaining space. A maximum-size message may fit with proof alone but fail to fit once the mandatory PING is included. That message remains eligible for later recovery. `Outbound::probe` is local metadata. PING also serves ordinary establishment, so a PING frame does not imply that its sender's PTO fired.
 
 ```text
 base PTO = smoothed RTT + max(4 × RTT variation, 1 ms) + 5 ms
@@ -393,4 +397,4 @@ The [simple client](../examples/simple_client.cpp) and [simple server](../exampl
 | GameNetworkingSockets | Open or accept a connection, send reliable or unreliable messages, and poll for messages or state changes. | Both expose message choices. Valve's library also provides fragmentation and reassembly, prioritized/weighted lanes and packet encryption. Its local receive buffer limits have different semantics from the explicit cumulative grants here. [Valve overview](https://github.com/ValveSoftware/GameNetworkingSockets) |
 | KCP | Supply packet input, drive update timers and provide an output callback for a conversation. | KCP is a reliability engine that the caller integrates with its own datagram transport. Its windows count segments. This project owns the UDP socket, peer handshake and event loop integration, and exposes both reliable and unreliable channels on one connection. [KCP integration and configuration](https://github.com/skywind3000/kcp/blob/master/README.en.md) |
 
-These projects use distinct wire formats. A peer for this repository must implement the current v5 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.
+These projects use distinct wire formats. A peer for this repository must implement the current v6 packet and frame rules, maintain the handshake and PN state, and obey the ACK and credit semantics. A C++ application using this library gets those behaviors from the `udp_transport` target and only needs to drive the public endpoint API.

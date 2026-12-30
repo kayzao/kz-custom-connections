@@ -8,6 +8,8 @@
 #include <bitset>
 #include <deque>
 #include <limits>
+#include <set>
+#include <span>
 
 namespace transport
 {
@@ -256,11 +258,19 @@ namespace transport
         /** Builds an initial or repeated handshake packet when its send conditions are met. */
         std::optional<Outbound> prepare_long(Time now) const;
 
-        /** Builds the next eligible SHORT using pacing, congestion, frame priority, and packet size limits. */
-        std::optional<Outbound> prepare_short(Time now) const;
+        std::optional<Time> delivery_deadline() const;
+        void update_send_work(MessageId id, const ReliableSend &send);
 
-        /** Builds a due PTO probe with PING and adds outstanding data or credit when space permits. */
-        std::optional<Outbound> prepare_probe(Time now) const;
+        enum class ShortKind { TerminalAck, Close, Fin, Probe, Regular, AckOnly };
+        struct ShortPlan
+        {
+            ShortKind kind;
+            std::size_t budget = 0; // Space after the header and any handshake proof.
+            bool include_credit = false;
+        };
+        bool needs_proof() const;
+        std::optional<ShortPlan> plan_short(Time now) const;
+        Outbound prepare_short(Time now, const ShortPlan &plan) const;
 
         /** Adds the client's handshake ACK when proof is due or the server has yet to confirm it. */
         void append_proof(Outbound &out, Time now) const;
@@ -277,12 +287,27 @@ namespace transport
             // A whole DATA message and its first fragment both use offset zero.
             std::map<std::pair<MessageId, Number>, std::size_t> selected;
         };
-        std::optional<Frame> next_data(Channel channel, const StagedData &staged, std::size_t budget,
-                                       bool probe_retry = false) const;
-        void append_data(Packet &packet, std::size_t &budget, bool probe_retry) const;
+        // Borrows queue or retained storage only until the packet is built.
+        struct DataSelection
+        {
+            MessageId id;
+            std::span<const std::uint8_t> payload;
+            Number offset = 0;
+            Number total = 0; // Only FRAGMENT carries a total message length.
 
-        /** Copies a byte slice into a frame if it fits the remaining budget. */
-        static std::optional<Fragment> make_fragment(MessageId id, const Bytes &bytes, Number offset, std::size_t size, std::size_t budget);
+            std::size_t encoded_size() const;
+            Frame materialize() const;
+        };
+
+        std::optional<DataSelection> next_data(Channel channel, const StagedData &staged,
+                                               std::size_t budget, bool retries_only = false) const;
+        std::optional<DataSelection> probe_data(Channel channel, const StagedData &staged,
+                                                std::size_t budget) const;
+        static std::optional<DataSelection> select_fragment(MessageId id, const Bytes &bytes,
+                                                            Number offset, std::size_t size, std::size_t budget);
+        std::size_t bulk_budget(std::size_t used) const;
+        bool has_data(std::size_t budget, std::size_t bulk) const;
+        void append_data(Packet &packet, std::size_t &budget, bool probe_retry) const;
 
         /** Moves the queued message into reliable tracking and charges its full credit on first submission. */
         ReliableSend &begin_reliable(MessageId id, Time now);
@@ -340,6 +365,8 @@ namespace transport
         std::array<std::deque<Queued>, channels> outgoing_; // Queued messages per channel, including reliable and unreliable.
         std::array<std::uint64_t, channels> sequence_{};
         std::map<MessageId, ReliableSend> reliable_;
+        // A partial message can also have lost slices. Keep its sequence here just once.
+        std::array<std::set<Number>, reliable_channels> send_work_;
         std::map<MessageId, Assembly> assemblies_; // Full storage is charged on first fragment.
         // Admit at most one window ahead of next_expected_, so live SEQs never alias a slot.
         std::array<std::uint64_t, reliable_channels> next_expected_{};
@@ -356,7 +383,9 @@ namespace transport
                     reliable_send_usage_.messages + unreliable_send_usage_.messages};
         }
         std::optional<PeerSendStatistics> send_statistics_;
-        unsigned next_channel_ = 0;
+        unsigned next_update_ = 0;
+        unsigned next_reliable_ = 0;
+        bool reliable_turn_ = false; // An update displaced reliable work on the previous send.
 
         Credit sent_total_{};
         Credit peer_credit_{};

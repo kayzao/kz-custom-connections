@@ -1,6 +1,7 @@
 #include "transport.hpp"
 
 #include "connection.hpp"
+#include "recovery.hpp"
 #include <map>
 
 namespace bench
@@ -20,7 +21,8 @@ public:
 
     TransportInfo info() const override
     {
-        return {"custom", "wire-v5", "reliable byte slices", "rotating multi-frame packing", false};
+        static const auto policy = "priority, reserve " + std::to_string(transport::Recovery::update_reserve) + " B";
+        return {"custom", "wire-v6", "reliable byte slices", "update-first packing", false, policy.c_str()};
     }
 
     void connect(const Address &remote) override { endpoint_.connect(ip(remote)); }
@@ -49,7 +51,9 @@ public:
     bool send(PeerId peer, Delivery delivery, std::span<const std::uint8_t> bytes) override
     {
         const auto channel = delivery == Delivery::ReliableOrdered
-            ? Channel::ReliableOrdered : Channel::UnreliableUnordered;
+            ? Channel::ReliableOrdered
+            : delivery == Delivery::UnreliableSequenced ? Channel::UnreliableSequenced
+                                                       : Channel::UnreliableUnordered;
         return endpoint_.send_message(peers_.at(peer), channel, bytes);
     }
 

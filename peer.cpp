@@ -144,6 +144,7 @@ namespace transport
                 if (pending != reliable_.end() && !pending->second.retry)
                 {
                     pending->second.retry = true;
+                    update_send_work(id, pending->second);
                     reliable_pending_bytes_ += pending->second.bytes.size();
                 }
             }
@@ -155,7 +156,10 @@ namespace transport
                 auto &send = entry->second;
                 const auto slice = send.fragments.find(id.offset);
                 if (slice != send.fragments.end() && send.retry_fragments.insert(id.offset).second)
+                {
+                    update_send_work(id.message, send);
                     reliable_pending_bytes_ += slice->second;
+                }
             }
             if (packet.credit && !covers(acknowledged_credit_, *packet.credit))
                 schedule_credit(now);
@@ -243,6 +247,8 @@ namespace transport
         for (auto &queue : outgoing_)
             queue.clear();
         reliable_.clear();
+        for (auto &work : send_work_)
+            work.clear();
         reliable_send_usage_ = {};
         reliable_pending_bytes_ = 0;
         unreliable_send_usage_ = {};
@@ -280,6 +286,20 @@ namespace transport
     bool Peer::can_retire(Time now) const
     {
         return finished_ && drain_deadline_ && now >= *drain_deadline_ && inbox_.empty() && !disconnected_event_;
+    }
+
+    std::optional<Time> Peer::delivery_deadline() const
+    {
+        std::optional<Time> deadline;
+        // First submissions follow sequence order. Retries keep the original timestamp.
+        for (unsigned ch = 0; ch < reliable_channels; ++ch)
+        {
+            const auto channel = static_cast<Channel>(ch);
+            const auto first = reliable_.lower_bound({channel, 0});
+            if (first != reliable_.end() && first->first.channel == channel)
+                earlier(deadline, first->second.committed_at + delivery_timeout);
+        }
+        return deadline;
     }
 
     /** Advances timeout, loss, retry, queue, and close state using the supplied time. */
@@ -339,8 +359,8 @@ namespace transport
                 queue.pop_front();
             }
         }
-        if (std::ranges::any_of(reliable_, [now](const auto &item)
-                                { return item.second.committed_at + delivery_timeout <= now; }))
+        const auto delivery = delivery_deadline();
+        if (delivery && now >= *delivery)
         {
             fail(Failure::DeliveryTimeout, now);
             return;
@@ -384,8 +404,8 @@ namespace transport
                 earlier(deadline, *fin_send_->deadline);
             if (const auto loss = recovery_.loss_deadline())
                 earlier(deadline, *loss);
-            for (const auto &[id, item] : reliable_)
-                earlier(deadline, item.committed_at + delivery_timeout);
+            if (const auto delivery = delivery_deadline())
+                earlier(deadline, *delivery);
             for (const auto &queue : outgoing_)
                 if (!queue.empty())
                     earlier(deadline, queue.front().queued_at + send_queue_timeout);
@@ -401,13 +421,12 @@ namespace transport
         if (accept_due_ && !finished_ && !remote_closed_ && !close_deadline_)
             earlier(deadline, std::max(now, last_accept_ + accept_response_interval));
 
-        /**
-         * Ask the same packet builder at each relevant future boundary. A blocked credit/window
-         * produces no candidate, so it cannot create a busy poll loop.
-         */
         const auto pacing = std::max(now, recovery_.next_send());
         auto consider = [&](Time time)
-        { if (prepare_short(time)) earlier(deadline, time); };
+        {
+            if ((!deadline || time < *deadline) && plan_short(time))
+                deadline = time;
+        };
         consider(pacing);
         if (credit_deadline_)
             consider(std::max(pacing, *credit_deadline_));

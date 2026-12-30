@@ -50,6 +50,14 @@ sockaddr_in address_of(const Address &address)
     return result;
 }
 
+Address remote_address(const sockaddr_in &address)
+{
+    char ip[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip)))
+        socket_error("TCP peer address");
+    return {ip, ntohs(address.sin_port)};
+}
+
 class Socket
 {
 public:
@@ -111,20 +119,24 @@ private:
 
 struct Peer
 {
-    Peer(Socket socket, bool connecting) : socket(std::move(socket)), connecting(connecting) {}
+    Peer(Socket socket, bool connecting, Address remote)
+        : socket(std::move(socket)), connecting(connecting), remote(std::move(remote)) {}
 
     Socket socket;
     bool connecting;
+    Address remote;
+    bool finishing = false;
     Bytes incoming;
     std::deque<Bytes> outgoing;
     std::size_t queued_bytes = 0;
     std::size_t send_offset = 0;
 };
 
-class Tcp final : public Transport
+class Tcp final : public TcpTransport
 {
 public:
-    Tcp(const Address &local, bool server) : local_(local)
+    Tcp(const Address &local, bool server, std::size_t minimum_frame_size)
+        : local_(local), minimum_frame_size_(minimum_frame_size)
     {
         if (!server)
             return;
@@ -158,8 +170,15 @@ public:
 
     void connect(const Address &remote) override
     {
-        if (listener_ || !peers_.empty())
+        if (!peers_.empty())
             throw std::logic_error("TCP connect requires an idle client");
+        connect_peer(remote);
+    }
+
+    PeerId connect_peer(const Address &remote) override
+    {
+        if (listener_ || peers_.size() >= max_peers)
+            throw std::logic_error("TCP connect requires a client with a free peer slot");
         const auto address = address_of(remote);
         Socket socket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         socket.nonblocking();
@@ -169,14 +188,14 @@ public:
                                        sizeof(address)) < 0;
         if (pending && errno != EINPROGRESS && errno != EINTR)
             socket_error("TCP connect");
-        add_peer(std::move(socket), pending);
+        return add_peer(std::move(socket), pending, remote);
     }
 
     bool send(PeerId id, Delivery delivery, std::span<const std::uint8_t> bytes) override
     {
         const auto found = peers_.find(id);
         if (delivery != Delivery::ReliableOrdered || found == peers_.end() || found->second.connecting ||
-            bytes.size() < header_size || bytes.size() > max_message_size)
+            found->second.finishing || bytes.size() < minimum_frame_size_ || bytes.size() > max_message_size)
             return false;
 
         auto &peer = found->second;
@@ -210,13 +229,25 @@ public:
             disconnect(id, "closed locally");
     }
 
+    void finish(PeerId id) override
+    {
+        const auto found = peers_.find(id);
+        if (found == peers_.end())
+            return;
+        if (found->second.outgoing.empty())
+            close(id);
+        else
+            found->second.finishing = true;
+    }
+
 private:
-    void add_peer(Socket socket, bool connecting)
+    PeerId add_peer(Socket socket, bool connecting, Address remote)
     {
         const auto id = next_peer_++;
-        peers_.try_emplace(id, std::move(socket), connecting);
+        const auto peer = peers_.try_emplace(id, std::move(socket), connecting, std::move(remote)).first;
         if (!connecting)
-            events_.push_back({EventType::Connected, id});
+            events_.push_back({EventType::Connected, id, {}, {}, peer->second.remote});
+        return id;
     }
 
     void disconnect(PeerId id, std::string reason)
@@ -227,7 +258,9 @@ private:
 
     void accept_peer()
     {
-        const int fd = ::accept(listener_->fd(), nullptr, nullptr);
+        sockaddr_in address{};
+        socklen_t size = sizeof(address);
+        const int fd = ::accept(listener_->fd(), reinterpret_cast<sockaddr *>(&address), &size);
         if (fd < 0)
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
@@ -239,7 +272,7 @@ private:
             return;
         socket.nonblocking();
         socket.configure_stream();
-        add_peer(std::move(socket), false);
+        add_peer(std::move(socket), false, remote_address(address));
     }
 
     void service(Milliseconds wait)
@@ -292,7 +325,7 @@ private:
             else
             {
                 peer.connecting = false;
-                events_.push_back({EventType::Connected, id});
+                events_.push_back({EventType::Connected, id, {}, {}, peer.remote});
             }
             return;
         }
@@ -329,7 +362,7 @@ private:
             std::uint32_t length;
             std::memcpy(&length, input.data() + consumed, length_bytes);
             const auto size = ntohl(length);
-            if (size < header_size || size > max_message_size)
+            if (size < minimum_frame_size_ || size > max_message_size)
             {
                 disconnect(id, "invalid TCP frame length");
                 return false;
@@ -370,9 +403,12 @@ private:
                 peer.send_offset = 0;
             }
         }
+        if (peer.finishing && peer.outgoing.empty())
+            close(id);
     }
 
     Address local_;
+    std::size_t minimum_frame_size_;
     std::optional<Socket> listener_;
     std::map<PeerId, Peer> peers_;
     std::deque<Event> events_;
@@ -382,6 +418,11 @@ private:
 
 std::unique_ptr<Transport> make_tcp(const Address &local, bool server)
 {
-    return std::make_unique<Tcp>(local, server);
+    return make_tcp(local, server, header_size);
+}
+
+std::unique_ptr<TcpTransport> make_tcp(const Address &local, bool server, std::size_t minimum_frame_size)
+{
+    return std::make_unique<Tcp>(local, server, minimum_frame_size);
 }
 }

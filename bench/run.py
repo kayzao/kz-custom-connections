@@ -63,7 +63,7 @@ def server(args, backend):
                     proc.wait()
 
 
-def client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes, update_hz, bind, label, flow):
+def client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes, update_hz, bind, label, flow, target, mode):
     options = {
         "backend": backend,
         "host": host,
@@ -82,6 +82,12 @@ def client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes
         "small-bytes": args.small_bytes,
         "update-hz": update_hz,
     }
+    if target:
+        options["bulk-mbps"] = target
+    if mode:
+        options["update-mode"] = mode
+    if args.update_timing and workload in ("mixed", "competing"):
+        options["update-timing"] = 1
     if args.sample_ms:
         options["sample-ms"] = args.sample_ms
     if args.diagnostics and backend == "custom":
@@ -108,10 +114,10 @@ def clients(commands):
             proc.wait()
 
 
-def run_trial(args, backend, workload, bulk_bytes, flight_bytes, update_hz, label):
+def run_trial(args, backend, workload, bulk_bytes, flight_bytes, update_hz, label, target, mode):
     with server(args, backend) as (host, port):
         binds = args.sender_binds if workload == "competing" else args.sender_binds[:1]
-        commands = [client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes, update_hz, bind, label, flow)
+        commands = [client_command(args, backend, workload, host, port, bulk_bytes, flight_bytes, update_hz, bind, label, flow, target, mode)
                     for flow, bind in enumerate(binds, 1)]
         # Allow for setup, both control exchanges, and the measurement and warmup windows.
         timeout = (args.duration_ms + args.warmup_ms + 8 * args.timeout_ms) / 1000 + 5
@@ -139,6 +145,11 @@ def parse():
     parser.add_argument("--small-bytes", type=int, default=64)
     parser.add_argument("--bulk-bytes", action="append", type=int, help="Repeat for a message size sweep")
     parser.add_argument("--flight-bytes", action="append", type=int, help="Repeat to sweep the bulk backlog cap")
+    parser.add_argument("--bulk-mbps", action="append", type=int,
+                        help="Per-flow bulk target in Mbps, repeatable. Default: 0 (saturated) and 20")
+    parser.add_argument("--update-mode", action="append", choices=("unordered", "sequenced"),
+                        help="Custom updates and echoes. Defaults to both modes")
+    parser.add_argument("--update-timing", action="store_true", help="Collect local timing breakdowns")
     parser.add_argument("--update-hz", action="append", type=int, help="Repeat to sweep the update offer rate")
     parser.add_argument("--path", default="loopback")
     parser.add_argument("--server-description", help="Remote build revision, host/OS, and any tunnel MTU")
@@ -160,6 +171,10 @@ def parse():
     args.bulk_bytes = args.bulk_bytes or [1024, 16 * 1024]
     args.flight_bytes = args.flight_bytes or [256 * 1024]
     args.update_hz = args.update_hz or [60]
+    args.bulk_mbps = args.bulk_mbps or [0, 20]
+    if not all(0 <= rate <= 100000 for rate in args.bulk_mbps):
+        parser.error("--bulk-mbps must be between 0 and 100000")
+    args.update_mode = args.update_mode or ["unordered", "sequenced"]
     if min(args.flight_bytes) < max(args.bulk_bytes):
         parser.error("each --flight-bytes must be at least as large as the largest --bulk-bytes")
     args.sender_binds = args.sender_binds or ["0.0.0.0", "0.0.0.0"]
@@ -201,7 +216,8 @@ def scenarios(args):
         for size in sizes:
             for cap in caps:
                 for rate in rates:
-                    yield workload, size, cap, rate
+                    for target in ([0] if workload == "baseline" else args.bulk_mbps):
+                        yield workload, size, cap, rate, target
 
 
 def main():
@@ -211,21 +227,25 @@ def main():
     failures = 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("a", encoding="utf-8") as output:
-        for workload, size, cap, rate in scenarios(args):
+        for workload, size, cap, rate, target in scenarios(args):
+            variants = [(backend, mode) for backend in args.backend
+                        for mode in (args.update_mode if backend == "custom" and
+                                     workload in ("mixed", "competing") else [None])]
             for repeat in range(args.repeats):
                 # Rotate the order so the same backend doesn't always run first.
-                offset = repeat % len(args.backend)
-                order = args.backend[offset:] + args.backend[:offset]
-                for backend in order:
-                    label = f"{run_id}/{backend}/{workload}/{size}/{cap}/{rate}/{repeat + 1}"
+                offset = repeat % len(variants)
+                order = variants[offset:] + variants[:offset]
+                for backend, mode in order:
+                    label = f"{run_id}/{backend}/{mode or 'native'}/{workload}/{size}/{cap}/{rate}/{target}/{repeat + 1}"
                     try:
-                        records = run_trial(args, backend, workload, size, cap, rate, label)
+                        records = run_trial(args, backend, workload, size, cap, rate, label, target, mode)
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                         failures += 1
                         failure = dict(schema=1, status="failed", run_id=run_id, trial_id=label,
                                        transport=backend, workload=workload, repeat=repeat + 1,
                                        path=args.path, bulk_message_bytes=size,
                                        bulk_flight_limit_bytes=cap, update_hz=rate,
+                                       bulk_target_mbps=target, update_mode=mode,
                                        error=str(error), runner_checkout=source)
                         output.write(json.dumps(failure, allow_nan=False) + "\n")
                         output.flush()
@@ -233,6 +253,8 @@ def main():
                         continue
                     completed = datetime.now(timezone.utc).isoformat()
                     for flow, record in enumerate(records, 1):
+                        if target and not record.get("bulk_target_met"):
+                            print(f"{label} flow {flow}: missed {target} Mbps target", file=sys.stderr)
                         record.update(status="ok", run_id=run_id, repeat=repeat + 1, flow=flow, flows=len(records),
                                       completed_utc=completed, runner_checkout=source,
                                       server_description=args.server_description or
@@ -240,7 +262,7 @@ def main():
                                       artifacts=args.artifact)
                         output.write(json.dumps(record, allow_nan=False) + "\n")
                     output.flush()
-                    print(f"{backend} {workload} {size} B cap={cap} update_hz={rate} trial {repeat + 1}: {len(records)} flow(s)",
+                    print(f"{backend} {mode or 'native'} target={target} {workload} {size} B cap={cap} update_hz={rate} trial {repeat + 1}: {len(records)} flow(s)",
                           file=sys.stderr)
     if failures:
         raise RuntimeError(f"{failures} trial(s) failed, see {args.output}")

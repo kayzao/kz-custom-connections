@@ -18,6 +18,9 @@ struct Settings
     std::size_t bulk_bytes = 16 * 1024;
     std::size_t flight_bytes = 256 * 1024;
     unsigned update_hz = 60;
+    unsigned bulk_mbps = 0; // Per flow. Zero offers bulk as fast as possible.
+    bool sequenced = false;
+    bool timing = false;
     bool diagnostics = false;
     Milliseconds sample_interval{0}; // Zero disables measurement history.
 };
@@ -55,6 +58,10 @@ struct Result
     std::uint64_t reliable_refusals = 0;
     std::uint64_t bulk_outstanding_peak_bytes = 0;
     Report delivered;
+    TimingSummary client_timing;
+    TimingStat schedule_lag;
+    TimingStat scheduled_rtt;
+    std::uint64_t on_time_echoes = 0;
     std::vector<double> rtt_ms;
     std::vector<IntervalSample> samples;
     std::optional<Diagnostics> diagnostics;

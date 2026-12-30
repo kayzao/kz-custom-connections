@@ -1,4 +1,5 @@
 #include "workload.hpp"
+#include "update_trace.hpp"
 
 #include <algorithm>
 #include <csignal>
@@ -14,6 +15,7 @@ namespace
 constexpr auto reliable = Delivery::ReliableOrdered;
 constexpr auto service_step = 1ms;
 constexpr auto server_step = 2ms;
+constexpr auto max_pacing_lag = 4ms; // Allow late 1 ms polls without banking long stalls.
 constexpr auto receipt_interval = 5ms;
 constexpr auto max_report_grace = 10s;
 constexpr unsigned send_batch = 16;
@@ -29,10 +31,90 @@ double millis(Clock::duration duration)
     return std::chrono::duration<double, std::milli>(duration).count();
 }
 
+struct Durations
+{
+    std::vector<std::uint64_t> ns;
+
+    void add(Clock::duration elapsed)
+    {
+        ns.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    }
+
+    TimingStat summary()
+    {
+        if (ns.empty())
+            return {};
+        const auto rank = ns.size() - ns.size() / 100;
+        auto it = ns.begin() + (rank - 1);
+        std::nth_element(ns.begin(), it, ns.end());
+        return {ns.size(), *it};
+    }
+};
+
+struct Stages
+{
+    Durations send_call, queue_to_socket, receive_to_ready, ready_to_delivery;
+
+    TimingSummary summary()
+    {
+        return {send_call.summary(), queue_to_socket.summary(),
+                receive_to_ready.summary(), ready_to_delivery.summary()};
+    }
+};
+
+// A process services one benchmark endpoint. Register only selected peers
+// and filter by phase so late warmup traffic cannot contaminate a measurement.
+class Trace final : public update_trace::Observer
+{
+    struct Target { std::uint64_t phase; Stages *stages; };
+    std::map<PeerId, Target> targets_;
+
+    Stages *find(PeerId peer, update_trace::Payload bytes)
+    {
+        const auto it = targets_.find(peer);
+        if (it == targets_.end())
+            return nullptr;
+        const auto msg = decode(bytes);
+        return msg && msg->phase == it->second.phase &&
+               (msg->kind == Kind::Update || msg->kind == Kind::Echo) ? it->second.stages : nullptr;
+    }
+
+public:
+    ~Trace() { update_trace::observer = nullptr; }
+
+    void track(PeerId peer, std::uint64_t phase, Stages *stages)
+    {
+        if (stages)
+            targets_[peer] = {phase, stages};
+        else
+            targets_.erase(peer);
+        update_trace::observer = targets_.empty() ? nullptr : this;
+    }
+
+    void submitted(std::uint32_t peer, update_trace::Payload bytes, Clock::time_point queued,
+                   Clock::time_point sent) override
+    {
+        if (auto *stages = find(peer, bytes))
+            stages->queue_to_socket.add(sent - queued);
+    }
+
+    void delivered(std::uint32_t peer, update_trace::Payload bytes, Clock::time_point received,
+                   Clock::time_point ready, Clock::time_point taken) override
+    {
+        if (auto *stages = find(peer, bytes))
+        {
+            stages->receive_to_ready.add(ready - received);
+            stages->ready_to_delivery.add(taken - ready);
+        }
+    }
+};
+
 struct Session
 {
     std::uint64_t phase = 0;
     Report report;
+    unsigned flags = 0;
+    Stages stages;
     std::unordered_set<std::uint64_t> update_ids;
     std::optional<Clock::time_point> first_bulk;
     std::optional<Clock::time_point> receipt_at;
@@ -104,6 +186,7 @@ private:
         }
         if (event.type == EventType::Disconnected)
         {
+            trace_.track(event.peer, 0, nullptr);
             sessions_.erase(event.peer);
             return;
         }
@@ -113,13 +196,16 @@ private:
             return;
 
         auto &session = found->second;
-        if (message->kind == Kind::Begin && message->body.empty() && message->sequence <= 1 &&
+        if (message->kind == Kind::Begin && message->body.empty() && message->sequence <= (paired_flag | sequenced_flag | timing_flag) &&
+            (!(message->sequence & sequenced_flag) || std::string_view(io_.info().name) == "custom") &&
             message->phase > session.phase &&
             (session.phase == 0 || session.reported))
         {
             session = Session{};
             session.phase = message->phase;
-            session.group_start = message->sequence == 1;
+            session.flags = static_cast<unsigned>(message->sequence);
+            session.group_start = session.flags & paired_flag;
+            trace_.track(event.peer, session.phase, session.flags & timing_flag ? &session.stages : nullptr);
             session.ready_pending = true;
         }
         if (message->phase != session.phase || session.reported || session.ready_pending)
@@ -173,14 +259,18 @@ private:
         ++session.report.updates;
         session.report.update_bytes += event.bytes.size();
         event.bytes.front() = static_cast<std::uint8_t>(Kind::Echo);
-        if (!io_.send(event.peer, update_delivery_, event.bytes))
+        const auto mode = session.flags & sequenced_flag ? Delivery::UnreliableSequenced : update_delivery_;
+        const auto start = session.flags & timing_flag ? Clock::now() : Clock::time_point{};
+        if (!io_.send(event.peer, mode, event.bytes))
             ++session.report.echoes_rejected;
+        else if (session.flags & timing_flag)
+            session.stages.send_call.add(Clock::now() - start);
     }
 
     void send_control(PeerId peer, Session &session, Clock::time_point now)
     {
         if (session.ready_pending && session.start_released &&
-            io_.send(peer, reliable, make_message(Kind::Ready, session.phase)))
+            io_.send(peer, reliable, make_message(Kind::Ready, session.phase, session.flags)))
             session.ready_pending = false;
         if (session.reported)
             return;
@@ -190,12 +280,20 @@ private:
             session.last_receipt = session.report.bulk_count;
             session.receipt_at.reset();
         }
-        if (session.report_at && now >= *session.report_at &&
-            io_.send(peer, reliable, make_report(session.phase, session.report)))
-            session.reported = true;
+        if (session.report_at && now >= *session.report_at)
+        {
+            if (session.flags & timing_flag)
+                session.report.timing = session.stages.summary();
+            if (io_.send(peer, reliable, make_report(session.phase, session.report)))
+            {
+                session.reported = true;
+                trace_.track(peer, 0, nullptr);
+            }
+        }
     }
 
     Transport &io_;
+    Trace trace_;
     Delivery update_delivery_;
     std::map<PeerId, Session> sessions_;
 };
@@ -206,14 +304,19 @@ class ClientPhase
 public:
     ClientPhase(Transport &io, PeerId peer, const Settings &settings, std::uint64_t phase)
         : io_(io), peer_(peer), settings_(settings), phase_(phase),
-          update_delivery_(io.info().update_delivery),
+          update_delivery_(settings.sequenced ? Delivery::UnreliableSequenced : io.info().update_delivery),
           ping_(make_message(Kind::Ping, phase, 0, settings.small_bytes)),
           bulk_(make_message(Kind::Bulk, phase, 0, settings.bulk_bytes)),
           update_(make_message(Kind::Update, phase, 0, settings.small_bytes)) {}
 
     Result run(Milliseconds duration)
     {
-        control(Kind::Begin, settings_.workload == Workload::Competing ? 1 : 0);
+        flags_ = (settings_.workload == Workload::Competing ? paired_flag : 0) |
+                 (settings_.sequenced ? sequenced_flag : 0) |
+                 (settings_.timing ? timing_flag : 0);
+        if (settings_.timing)
+            trace_.track(peer_, phase_, &stages_);
+        control(Kind::Begin, flags_);
         wait_for([&] { return ready_; }, "benchmark ready");
         if (phase_ == 2 && settings_.diagnostics)
         {
@@ -223,6 +326,7 @@ public:
         }
         const auto cpu_start = std::clock();
         start_ = Clock::now();
+        next_bulk_ = start_;
         last_sample_ = start_;
         history_at_ = start_;
         const auto end = start_ + duration;
@@ -262,6 +366,14 @@ public:
             (result_.updates_queued != result_.delivered.updates ||
              result_.updates_queued * update_.size() != result_.delivered.update_bytes))
             throw std::runtime_error("reliable update deliveries did not match admitted messages and bytes");
+        if (settings_.timing)
+        {
+            if (!result_.delivered.timing)
+                throw std::runtime_error("missing server timing report");
+            result_.client_timing = stages_.summary();
+            result_.schedule_lag = schedule_lag_.summary();
+            result_.scheduled_rtt = scheduled_rtt_.summary();
+        }
         return std::move(result_);
     }
 
@@ -364,6 +476,12 @@ private:
         }
     }
 
+    Clock::time_point scheduled(std::uint64_t sequence) const
+    {
+        return start_ + std::chrono::nanoseconds{static_cast<std::int64_t>(
+            sequence * 1'000'000'000ULL / settings_.update_hz)};
+    }
+
     void offer_update(Clock::time_point end)
     {
         const auto now = Clock::now();
@@ -376,8 +494,14 @@ private:
         result_.updates_missed += due - result_.updates_offered - 1;
         result_.updates_offered = due;
         set_sequence(update_, due - 1);
+        const auto call_start = settings_.timing ? Clock::now() : now;
         if (io_.send(peer_, update_delivery_, update_))
         {
+            if (settings_.timing)
+            {
+                stages_.send_call.add(Clock::now() - call_start);
+                schedule_lag_.add(now - scheduled(due - 1));
+            }
             ++result_.updates_queued;
             updates_.emplace(due - 1, now);
         }
@@ -389,6 +513,8 @@ private:
     {
         for (unsigned i = 0; i < send_batch && Clock::now() < end; ++i)
         {
+            if (settings_.bulk_mbps && Clock::now() < next_bulk_)
+                return;
             const auto outstanding = (result_.bulk_queued - receipts_) * bulk_.size();
             if (outstanding + bulk_.size() > settings_.flight_bytes)
                 return;
@@ -402,6 +528,14 @@ private:
                 return;
             }
             ++result_.bulk_queued;
+            if (settings_.bulk_mbps)
+            {
+                // Pace admitted application bytes. Recover short intervals
+                // of scheduler jitter without banking a long blocked burst.
+                const auto interval = std::chrono::nanoseconds{
+                    static_cast<std::int64_t>((bulk_.size() * 8000ULL + settings_.bulk_mbps - 1) / settings_.bulk_mbps)};
+                next_bulk_ = std::max(next_bulk_, Clock::now() - max_pacing_lag) + interval;
+            }
             result_.bulk_outstanding_peak_bytes = std::max<std::uint64_t>(
                 result_.bulk_outstanding_peak_bytes, outstanding + bulk_.size());
         }
@@ -432,6 +566,8 @@ private:
         switch (message.kind)
         {
         case Kind::Ready:
+            if (message.sequence != flags_)
+                throw std::runtime_error("server did not confirm benchmark options");
             ready_ = true;
             break;
         case Kind::Receipt:
@@ -457,6 +593,11 @@ private:
             if (const auto sent = updates_.find(message.sequence); sent != updates_.end())
             {
                 result_.rtt_ms.push_back(millis(now - sent->second));
+                const auto age = now - scheduled(message.sequence);
+                if (settings_.timing)
+                    scheduled_rtt_.add(age);
+                if (now <= scheduled(message.sequence + 1))
+                    ++result_.on_time_echoes;
                 updates_.erase(sent);
             }
             break;
@@ -470,6 +611,11 @@ private:
     const Settings &settings_;
     std::uint64_t phase_;
     Delivery update_delivery_;
+    Trace trace_;
+    Stages stages_;
+    Durations schedule_lag_, scheduled_rtt_;
+    unsigned flags_ = 0;
+    Clock::time_point next_bulk_;
     Bytes ping_;
     Bytes bulk_;
     Bytes update_;

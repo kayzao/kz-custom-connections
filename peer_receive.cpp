@@ -192,6 +192,7 @@ namespace transport
         if (entry->second.retry)
             reliable_pending_bytes_ -= entry->second.bytes.size();
         reliable_send_usage_.release(entry->second.bytes.size());
+        send_work_[index(id.channel)].erase(id.sequence);
         reliable_.erase(entry);
     }
 
@@ -207,7 +208,10 @@ namespace transport
         {
             send.acknowledged_bytes += slice->second;
             if (send.retry_fragments.erase(id.offset))
+            {
                 reliable_pending_bytes_ -= slice->second;
+                update_send_work(id.message, send);
+            }
             send.fragments.erase(slice);
         }
         if (send.acknowledged_bytes == send.bytes.size())
@@ -486,9 +490,8 @@ namespace transport
     }
 
     /**
-     * Applies unreliable channel rules: unordered messages are delivered on
-     * arrival, while sequenced messages are delivered only when newer than the
-     * last delivered message on that channel.
+     * Queues unordered messages as they arrive. Sequenced messages must be
+     * newer than the last admitted sequence and can replace an unread snapshot.
      */
     void Peer::deliver_unreliable(Data &data, Number pn)
     {

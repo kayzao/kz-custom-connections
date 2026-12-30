@@ -33,9 +33,14 @@ HISTORY_LABELS = {
 }
 
 CONTEXT = ("path", "client_host", "client_bind", "server_address", "server_description",
+           "bulk_target_mbps", "load_status", "update_timing",
            "build_type", "duration_ms", "warmup_ms", "grace_ms", "sample_interval_ms")
 COLORS = {"custom": "#1565A5", "tcp": "#A53562", "enet": "#AB4700", "gns": "#16755A", "quic": "#7852A3"}
 PANELS_PER_PAGE = 6
+
+
+def series_color(transport, delivery):
+    return "#009BA0" if delivery == "unreliable_sequenced" else COLORS.get(transport, "#475569")
 
 
 def group_items(items, fields):
@@ -43,6 +48,13 @@ def group_items(items, fields):
     for row in items:
         groups[tuple(row.get(key) for key in fields)].append(row)
     return sorted(groups.items(), key=lambda group: str(group[0]))
+
+
+def load_caption(row):
+    status = row["load_status"]
+    if row["bulk_target_mbps"]:
+        status += f" {row['bulk_target_mbps']} Mbps/flow"
+    return status + (" · timed" if row["update_timing"] else "")
 
 
 def panel_title(row):
@@ -63,6 +75,8 @@ def backend_label(row, versions):
         name = f"{name} {row['version']}\n{row['revision'][:8]}"
         if len({variant[2] for variant in versions[row["transport"]]}) > 1:
             name += f"\n{row['send_policy']}"
+    if row["update_delivery"] == "unreliable_sequenced":
+        name += " (sequenced)"
     if row["diagnostics"]:
         name += " (diag)"
     if row["update_delivery"] == "reliable_ordered" and row["workload"] in ("mixed", "competing"):
@@ -74,7 +88,7 @@ def draw_summary(ax, rows, versions, _):
     for i, row in enumerate(rows):
         center = row["median"]
         ax.errorbar(i, center, yerr=[[center - row["minimum"]], [row["maximum"] - center]],
-                    fmt="o", capsize=4, markersize=6, color=COLORS.get(row["transport"], "#475569"))
+                    fmt="o", capsize=4, markersize=6, color=series_color(row["transport"], row["update_delivery"]))
     ax.set_xticks(range(len(rows)), [backend_label(row, versions) for row in rows], fontsize=8)
     ax.set_xlim(-0.55, len(rows) - 0.45)
 
@@ -87,7 +101,7 @@ def draw_history(ax, rows, versions, metric):
         ax.plot([point["elapsed_ms"] / 1000 for point in points],
                 [point.get(metric) for point in points],
                 label=label if label not in labeled else "_nolegend_",
-                color=COLORS.get(row["transport"], "#475569"), alpha=0.65, marker=".", linewidth=1.3)
+                color=series_color(row["transport"], row["update_delivery"]), alpha=0.65, marker=".", linewidth=1.3)
         labeled.add(label)
     ax.set_xlabel("Seconds since measurement started", fontsize=9)
     ax.legend(frameon=False, fontsize=8, ncols=2)
@@ -122,6 +136,7 @@ def render(rows, target, history=False):
                 fig.suptitle(f"{title}  ·  {workload}" if workload else title, fontsize=16, fontweight="bold")
                 first = context_rows[0]
                 subtitle = f"{first['path']}  ·  {first['build_type']}  ·  {first['duration_ms'] / 1000:g} s measured"
+                subtitle += " · " + load_caption(first)
                 if history:
                     subtitle += f"  ·  ~{first['sample_interval_ms']} ms intervals"
                 note = "Each line is a trial" if history else "Dots are medians, whiskers show the full range"

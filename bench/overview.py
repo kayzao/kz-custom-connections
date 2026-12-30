@@ -3,7 +3,7 @@
 from collections import defaultdict
 from statistics import mean, median
 
-from charts import COLORS, CONTEXT, group_items
+from charts import series_color, CONTEXT, group_items, load_caption
 
 WORKLOADS = ("baseline", "bulk", "mixed", "competing")
 VARIANT = ("transport", "version", "revision", "send_policy", "diagnostics", "update_delivery")
@@ -19,6 +19,8 @@ def variant_label(variant, variants):
         label += f" {version} {revision[:8]}"
         if len({item[3] for item in peers}) > 1:
             label += f" {policy}"
+    if update_delivery == "unreliable_sequenced":
+        label += " (sequenced)"
     if diagnostics:
         label += " (diag)"
     if update_delivery == "reliable_ordered":
@@ -137,7 +139,7 @@ def draw_bars(ax, values, variants, metric):
     plotted = [(v, values.get(v, {}).get(metric)) for v in variants]
     plotted = [(v, value) for v, value in plotted if value is not None]
     ax.bar(range(len(plotted)), [value for _, value in plotted], width=0.58,
-           color=[COLORS.get(v[0], "#475569") for v, _ in plotted])
+           color=[series_color(v[0], v[5]) for v, _ in plotted])
     ax.set_xticks(range(len(plotted)), [variant_label(v, variants) for v, _ in plotted], fontsize=8)
 
 
@@ -152,9 +154,9 @@ def draw_sweep(ax, results, variants, metric, workload, cap, hz_values, update_s
             if any(value is not None for value in values.values()):
                 ax.plot(range(len(sizes)), [values.get(size) for size in sizes],
                         linestyle=STYLES[rate_index], marker="o", markersize=4,
-                        color=COLORS.get(variant[0], "#475569"), alpha=0.9,
+                        color=series_color(variant[0], variant[5]), alpha=0.9,
                         label=variant_label(variant, variants),
-                        markerfacecolor="white" if variant[4] else COLORS.get(variant[0], "#475569"))
+                        markerfacecolor="white" if variant[4] else series_color(variant[0], variant[5]))
     ax.set_xticks(range(len(sizes)), [size_label(size) for size in sizes])
     ax.set_title(f"{workload.title()} · {size_label(cap)} cap", loc="left", fontsize=10)
 
@@ -242,7 +244,7 @@ def time_chart(plt, rows, variants, note, directory):
         for i, variant in enumerate(variants):
             if rates := groups.get((case, variant)):
                 ax.plot(list(rates), list(rates.values()), marker="o",
-                        color=COLORS.get(variant[0], "#475569"), linestyle=STYLES[(i // 4) % len(STYLES)],
+                        color=series_color(variant[0], variant[5]), linestyle=STYLES[(i // 4) % len(STYLES)],
                         label=variant_label(variant, variants))
         ax.set_title(case_caption(case), loc="left", fontsize=10)
         ax.set_xlabel("Second since measurement started")
@@ -266,6 +268,7 @@ def render_overview(rows, directory):
         target.mkdir(parents=True, exist_ok=True)
         first = items[0]
         note = f"{first['path']} · {first['build_type']} · {first['duration_ms'] / 1000:g} s measured"
+        note += " · " + load_caption(first)
         results = case_metrics(items)
         variants = sorted({variant for _, variant in results})
         for metric, title, filename in (

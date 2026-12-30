@@ -6,8 +6,16 @@ if(BENCH_ENET OR BENCH_GNS OR BENCH_QUIC)
     enable_language(C)
 endif()
 
+# Compile timing hooks only into the benchmark's copy of the transport.
+get_target_property(transport_sources udp_transport SOURCES)
+list(TRANSFORM transport_sources PREPEND "${PROJECT_SOURCE_DIR}/")
+add_library(bench_udp_transport STATIC ${transport_sources})
+target_compile_features(bench_udp_transport PUBLIC cxx_std_20)
+target_include_directories(bench_udp_transport PUBLIC "${PROJECT_SOURCE_DIR}")
+target_compile_definitions(bench_udp_transport PUBLIC BENCH_UPDATE_TRACE TRANSPORT_UPDATE_RESERVE_BYTES=${UPDATE_RESERVE_BYTES})
+
 add_executable(transport_bench main.cpp transport.cpp protocol.cpp workload.cpp adapters/custom.cpp adapters/tcp.cpp)
-target_link_libraries(transport_bench PRIVATE udp_transport)
+target_link_libraries(transport_bench PRIVATE bench_udp_transport)
 target_include_directories(transport_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(transport_bench PRIVATE BENCH_BUILD_TYPE="$<CONFIG>")
 
@@ -87,6 +95,8 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME benchmark_tcp_loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tcp_test.py" "$<TARGET_FILE:transport_bench>")
-        set_tests_properties(benchmark_tcp_loopback PROPERTIES TIMEOUT 45)
+        add_test(NAME benchmark_update_loopback COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/update_test.py" "$<TARGET_FILE:transport_bench>")
+        set_tests_properties(benchmark_tcp_loopback benchmark_update_loopback PROPERTIES TIMEOUT 45)
     endif()
 endif()
