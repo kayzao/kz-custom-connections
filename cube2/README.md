@@ -75,8 +75,8 @@ sockets.
 TCP carries all game channels over one ordered connection with
 `TCP_NODELAY`. The custom wire-v6 backend uses one reliable ordered lane for flagged
 game packets. The periodic client position bundle uses native
-`UnreliableSequenced`, which lets v6 replace an unread snapshot when a newer
-one arrives. Immediate position messages, independent updates, and server
+`UnreliableSequenced`, which filters late or duplicate sequences and queues
+accepted snapshots in arrival order. Immediate position messages, independent updates, and server
 relay batches use `UnreliableUnordered`. A server relay batch can cover
 different players from the prior batch. Large unflagged packets use reliable
 delivery. TCP and custom

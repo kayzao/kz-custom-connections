@@ -75,7 +75,7 @@ if(CUBE2_BUILD_CLIENT)
         fpsgame/movable.cpp fpsgame/render.cpp fpsgame/scoreboard.cpp fpsgame/server.cpp
         fpsgame/waypoint.cpp fpsgame/weapon.cpp)
     list(TRANSFORM client_sources PREPEND "${cube_source}/")
-    # Route only the periodic position bundle through the replaceable snapshot lane.
+    # Route only the periodic position bundle through the sequenced snapshot lane.
     # The immediate position sends and server relay batches use the regular path.
     set(engine_client "${cube_source}/engine/client.cpp")
     set(game_client "${cube_source}/fpsgame/client.cpp")
