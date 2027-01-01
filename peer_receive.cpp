@@ -491,7 +491,7 @@ namespace transport
 
     /**
      * Queues unordered messages as they arrive. Sequenced messages must be
-     * newer than the last admitted sequence and can replace an unread snapshot.
+     * newer than the last admitted sequence. A full ring leaves that sequence unchanged.
      */
     void Peer::deliver_unreliable(Data &data, Number pn)
     {
@@ -506,9 +506,15 @@ namespace transport
      * Removes the next ready application delivery, returning reliable receive
      * capacity to the peer and scheduling an updated credit advertisement.
      */
-    std::optional<Delivery> Peer::take_delivery(Time now)
+    std::optional<Delivery> Peer::take_delivery(Time now, ReceiveMode mode)
     {
-        auto delivery = inbox_.take();
+        std::optional<Delivery> delivery;
+        switch (mode)
+        {
+        case ReceiveMode::Scheduled:  delivery = inbox_.take(); break;
+        case ReceiveMode::Reliable:   delivery = inbox_.take_reliable(); break;
+        case ReceiveMode::Unreliable: delivery = inbox_.take_unreliable(); break;
+        }
         if (delivery && reliable(delivery->channel))
         {
             /**

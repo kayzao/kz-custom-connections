@@ -43,7 +43,8 @@ void socket_roundtrip()
         for (std::size_t i = 0; i < roles.size(); ++i)
         {
             auto &[socket, handle] = roles[i];
-            const auto event = socket->service_for(1ms);
+            // Each client polls only its echo class and still receives lifecycle events.
+            const auto event = i == 0 ? socket->take_reliable(1ms) : socket->take_unreliable(1ms);
             if (!event) continue;
             if (const auto *connected = std::get_if<PeerConnected>(&*event))
             {

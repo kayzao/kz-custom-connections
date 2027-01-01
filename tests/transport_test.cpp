@@ -804,7 +804,9 @@ void close_retries_and_receive_retention()
     check(frame<Close>(repeat.packet) && repeat.packet.number > close.packet.number, "CLOSE retry did not get fresh PN");
     deliver(pair.server, repeat, pair.now);
     deliver(pair.client, emit(pair.server, pair.now), pair.now);
-    const auto kept = pair.server.take_delivery(pair.now);
+    check(!pair.server.take_delivery(pair.now, Peer::ReceiveMode::Unreliable) && pair.server.has_ready_delivery(),
+          "filtered poll discarded reliable message after close");
+    const auto kept = pair.server.take_delivery(pair.now, Peer::ReceiveMode::Reliable);
     check(kept && kept->payload == bytes("kept"), "CLOSE discarded ready reliable data");
     const auto client_closed = pair.client.take_disconnected();
     const auto server_closed = pair.server.take_disconnected();
