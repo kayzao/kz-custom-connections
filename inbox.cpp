@@ -13,7 +13,8 @@ namespace transport
     }
 
     Inbox::Inbox(std::size_t byte_capacity, std::size_t message_capacity)
-        : storage_(byte_capacity), slots_(message_capacity), ready_(message_capacity + unreliable_capacity)
+        : storage_(byte_capacity), slots_(message_capacity),
+          reliable_ready_(message_capacity), unreliable_ready_(unreliable_capacity)
     {
         // Reserve bytes, slots, and delivery positions before the handshake advertises credit.
         free_slots_.reserve(message_capacity);
@@ -71,13 +72,8 @@ namespace transport
         std::ranges::copy(payload, storage_.data() + slot.offset + offset);
     }
 
-    void Inbox::push_ready(Ready value)
-    {
-        ready_[(ready_head_ + ready_count_) % ready_.size()] = std::move(value);
-        ++ready_count_;
-    }
-
-    void Inbox::make_ready(SlotId id) { push_ready(id); }
+    // Each live slot enters the ready ring at most once, so its reservation guarantees room.
+    void Inbox::make_ready(SlotId id) { reliable_ready_.push(id); }
 
     bool Inbox::push_unreliable(Delivery delivery)
     {
@@ -88,20 +84,10 @@ namespace transport
             delivery.ready = std::chrono::steady_clock::now();
         }
 #endif
-        const bool sequenced = delivery.channel == Channel::UnreliableSequenced;
-        if (sequenced && pending_sequenced_)
-        {
-            // The peer has already checked the sequence. Replace the unread
-            // snapshot without changing its position or consuming another entry.
-            std::get<Delivery>(ready_[*pending_sequenced_]) = std::move(delivery);
-            return true;
-        }
-        if (unreliable_count_ == unreliable_capacity)
+        // Both unreliable channels share FIFO order. Never evict an admitted message.
+        if (unreliable_ready_.full())
             return false;
-        if (sequenced)
-            pending_sequenced_ = (ready_head_ + ready_count_) % ready_.size();
-        push_ready(std::move(delivery));
-        ++unreliable_count_;
+        unreliable_ready_.push(std::move(delivery));
         return true;
     }
 
@@ -124,27 +110,39 @@ namespace transport
 
     std::optional<Delivery> Inbox::take()
     {
-        if (empty())
+        // Never idle if either class has work. The burst bound counts messages, not bytes.
+        if (!unreliable_ready_.empty() &&
+            (reliable_ready_.empty() || unreliable_streak_ < max_unreliable_burst))
+            return take_unreliable();
+        return take_reliable();
+    }
+
+    std::optional<Delivery> Inbox::take_reliable()
+    {
+        if (reliable_ready_.empty())
             return std::nullopt;
-        auto &front = ready_[ready_head_];
-        std::optional<Delivery> result;
-        if (const auto *id = std::get_if<SlotId>(&front))
-        {
-            const auto &slot = slots_[*id];
-            const auto *data = storage_.data() + slot.offset;
-            result = Delivery{slot.channel, slot.packet_number, Bytes(data, data + slot.size)};
-            release(*id);
-        }
-        else
-        {
-            result = std::move(std::get<Delivery>(front));
-            --unreliable_count_;
-        }
-        if (pending_sequenced_ == ready_head_)
-            pending_sequenced_.reset();
-        front = SlotId{};
-        ready_head_ = (ready_head_ + 1) % ready_.size();
-        --ready_count_;
+
+        const auto id = reliable_ready_.entries[reliable_ready_.head];
+        const auto &slot = slots_[id];
+        const auto *data = storage_.data() + slot.offset;
+        // Copy before popping so allocation failure leaves the reservation and queue intact.
+        Delivery result{slot.channel, slot.packet_number, Bytes(data, data + slot.size)};
+        reliable_ready_.pop();
+        release(id);
+        unreliable_streak_ = 0;
+        return result;
+    }
+
+    std::optional<Delivery> Inbox::take_unreliable()
+    {
+        if (unreliable_ready_.empty())
+            return std::nullopt;
+
+        auto result = std::move(unreliable_ready_.entries[unreliable_ready_.head]);
+        unreliable_ready_.pop();
+        // Explicit takes also count toward the next automatically scheduled turn.
+        if (unreliable_streak_ < max_unreliable_burst)
+            ++unreliable_streak_;
         return result;
     }
 
@@ -156,6 +154,7 @@ namespace transport
         Bytes{}.swap(storage_);
         std::vector<Slot>{}.swap(slots_);
         std::vector<SlotId>{}.swap(free_slots_);
-        std::vector<Ready>{}.swap(ready_);
+        reliable_ready_ = ReadyRing<SlotId>(0);
+        unreliable_ready_ = ReadyRing<Delivery>(0);
     }
 } // namespace transport
