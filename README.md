@@ -46,9 +46,10 @@ Unreliable messages must fit in one datagram. UDP payloads are capped at 1,200
 bytes.
 
 By default, each peer delivers up to four consecutive unreliable messages
-before a waiting reliable message. Each class preserves readiness order.
-Sequenced updates must be newer than the last admitted sequence. A full
-unreliable queue drops new arrivals. To select a class, call
+before a waiting reliable message. The two unreliable channels alternate when both
+have data, preserving FIFO order within each channel. Each has 128 slots.
+Each full queue drops its oldest entry to admit a new arrival. Sequenced
+updates must pass sequence validation before eviction. To select a class, call
 `Endpoint::take_reliable()` or `Endpoint::take_unreliable()`. Both are
 nonblocking by default and accept the same millisecond timeout as
 `service_for()`. Both return optional endpoint events, including lifecycle

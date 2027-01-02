@@ -223,10 +223,10 @@ A datagram need not be the next PN to be received. The socket can take input whe
 |---|---|---|
 | 0, reliable ordered | Buffer messages ahead of a gap and release consecutive SEQs in order. | Commands whose meaning depends on earlier commands. |
 | 1, reliable unordered | Make a new SEQ ready immediately and track it in a deduplication bitmap. | Independent work that must arrive without waiting on an earlier message. |
-| 2, unreliable unordered | No message SEQ. Deliver accepted packets' messages as they arrive if there is queue space. | Independent, disposable events. PN history deduplicates repeated datagrams. |
-| 3, unreliable sequenced | Ignore stale or duplicate sequences. Append newer updates in FIFO order. If the unreliable queue is full, drop the arrival without advancing the last admitted sequence. | Replaceable updates where an older arrival would overwrite newer state. |
+| 2, unreliable unordered | No message SEQ. Queue messages in arrival order, evicting the oldest when full. | Independent, disposable events. PN history deduplicates repeated datagrams. |
+| 3, unreliable sequenced | Ignore stale or duplicate sequences. Append newer updates in FIFO order. If full, evict the oldest queued update before admitting a newer sequence. | Replaceable updates where an older arrival would overwrite newer state. |
 
-Each reliable channel uses a 4,096-position sequence window relative to its first missing SEQ. A sender checks its span against the oldest unacknowledged SEQ on that channel. The receiver can use bounded circular storage or a bitmap because it rejects SEQs beyond the supported span. The unreliable inbox has its own 256-message maximum, preserving the slots promised to reliable traffic.
+Each reliable channel uses a 4,096-position sequence window relative to its first missing SEQ. A sender checks its span against the oldest unacknowledged SEQ on that channel. The receiver can use bounded circular storage or a bitmap because it rejects SEQs beyond the supported span. Each unreliable channel has its own 128-entry FIFO. Delivery alternates between nonempty unreliable queues, with no cross-channel ordering guarantee.
 
 ### How the endpoint decides when to do work
 
