@@ -94,8 +94,10 @@ namespace transport
         /** Consumes the pending connection-established notification, if any. */
         bool take_connected();
 
-        /** Takes the oldest ready message and schedules a credit update if reliable storage was freed. */
-        std::optional<Delivery> take_delivery(Time now);
+        // All receive modes share credit return and teardown handling.
+        enum class ReceiveMode { Scheduled, Reliable, Unreliable };
+        std::optional<Delivery> take_delivery(Time now, ReceiveMode mode = ReceiveMode::Scheduled);
+        bool has_ready_delivery() const { return !inbox_.empty(); }
 
         /** Takes the pending terminal status once, including whether reliable input was left incomplete. */
         std::optional<Disconnection> take_disconnected();

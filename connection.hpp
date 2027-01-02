@@ -124,7 +124,13 @@ public:
     void enable_send_statistics(PeerHandle peer);
     PeerSendStatistics send_statistics(PeerHandle peer) const;
     // Services the endpoint by processing incoming datagrams, updating peer states, and generating events. It runs until the specified timeout is reached or an event occurs.
+    // Per peer, serve at most four consecutive updates while reliable messages are ready.
     std::optional<EndpointEvent> service_for(std::chrono::milliseconds timeout);
+
+    // These service calls filter message events only. Both still drive I/O and return lifecycle
+    // events. Drain both classes to release reliable credit and allow close events to surface.
+    std::optional<EndpointEvent> take_reliable(std::chrono::milliseconds timeout = {});
+    std::optional<EndpointEvent> take_unreliable(std::chrono::milliseconds timeout = {});
 
 private:
     class Impl;

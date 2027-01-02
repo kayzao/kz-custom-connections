@@ -45,6 +45,17 @@ to the peer. Reliable messages may be up to 256 KiB, subject to peer credit.
 Unreliable messages must fit in one datagram. UDP payloads are capped at 1,200
 bytes.
 
+By default, each peer delivers up to four consecutive unreliable messages
+before a waiting reliable message. The two unreliable channels alternate when both
+have data, preserving FIFO order within each channel. Each has 128 slots.
+Each full queue drops its oldest entry to admit a new arrival. Sequenced
+updates must pass sequence validation before eviction. To select a class, call
+`Endpoint::take_reliable()` or `Endpoint::take_unreliable()`. Both are
+nonblocking by default and accept the same millisecond timeout as
+`service_for()`. Both return optional endpoint events, including lifecycle
+events. Poll both classes or resume `service_for()` to avoid starving the
+other class and delaying close notifications.
+
 ## Benchmarks
 
 The optional benchmark compares the custom transport with TCP, ENet,

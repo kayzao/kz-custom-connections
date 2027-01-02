@@ -297,7 +297,7 @@ public:
     /**
      * Services the endpoint by processing incoming datagrams, updating peer states, and generating events. It runs until the specified timeout is reached or an event occurs.
      */
-    std::optional<EndpointEvent> service(std::chrono::milliseconds timeout)
+    std::optional<EndpointEvent> service(std::chrono::milliseconds timeout, Peer::ReceiveMode mode)
     {
         if (timeout < 0ms || timeout.count() > std::numeric_limits<int>::max())
             throw std::invalid_argument("invalid service timeout");
@@ -313,7 +313,7 @@ public:
             if (!blocked_)
                 flush();
             now = Clock::now();
-            if (auto event = next_event(now))
+            if (auto event = next_event(now, mode))
                 return event;
             retire(now);
             if (now >= deadline)
@@ -500,7 +500,7 @@ private:
         }
     }
 
-    std::optional<EndpointEvent> next_event(Time now)
+    std::optional<EndpointEvent> next_event(Time now, Peer::ReceiveMode mode)
     {
         auto current = peers_.upper_bound(event_cursor_);
         for (std::size_t checked = 0; checked < peers_.size(); ++checked, ++current)
@@ -514,7 +514,7 @@ private:
                 event_cursor_ = cid;
                 return PeerConnected{handle};
             }
-            if (auto data = entry.peer.take_delivery(now))
+            if (auto data = entry.peer.take_delivery(now, mode))
             {
                 event_cursor_ = cid;
 #ifdef BENCH_UPDATE_TRACE
@@ -523,6 +523,9 @@ private:
 #endif
                 return MessageReceived{handle, data->channel, data->packet_number, std::move(data->payload)};
             }
+            // A filtered poll may have skipped ready messages. Never let EOF or disconnect pass them.
+            if (entry.peer.has_ready_delivery())
+                continue;
             if (entry.peer.take_input_closed())
             {
                 event_cursor_ = cid;
@@ -594,4 +597,17 @@ void Endpoint::enable_send_statistics(PeerHandle peer) { impl_->peer(peer).enabl
 
 PeerSendStatistics Endpoint::send_statistics(PeerHandle peer) const { return impl_->send_statistics(peer); }
 
-std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds timeout) { return impl_->service(timeout); }
+std::optional<EndpointEvent> Endpoint::service_for(std::chrono::milliseconds timeout)
+{
+    return impl_->service(timeout, Peer::ReceiveMode::Scheduled);
+}
+
+std::optional<EndpointEvent> Endpoint::take_reliable(std::chrono::milliseconds timeout)
+{
+    return impl_->service(timeout, Peer::ReceiveMode::Reliable);
+}
+
+std::optional<EndpointEvent> Endpoint::take_unreliable(std::chrono::milliseconds timeout)
+{
+    return impl_->service(timeout, Peer::ReceiveMode::Unreliable);
+}

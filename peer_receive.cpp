@@ -318,16 +318,9 @@ namespace transport
             complete_fin(now);
             return;
         }
-        // Packet number is too old or already received, but still process ACKs and refresh idle timer.
-        if (received_.too_old(packet.number))
+        // Ignore old and duplicate packets without changing the original ACK deadline.
+        if (received_.too_old(packet.number) || received_.contains(packet.number))
             return;
-        if (received_.contains(packet.number))
-        {
-            // send another ACK for the packet if it was ACK-eliciting, even if it's a duplicate
-            if (eliciting(packet))
-                received_.report(packet.number, now);
-            return;
-        }
 
         // If FIN is present, ensure it matches the expected end of the channel and that no stale sequences are buffered.
         if (fin && !matches_fin(*fin))
@@ -491,7 +484,7 @@ namespace transport
 
     /**
      * Queues unordered messages as they arrive. Sequenced messages must be
-     * newer than the last admitted sequence and can replace an unread snapshot.
+     * newer than the last admitted sequence. A full ring leaves that sequence unchanged.
      */
     void Peer::deliver_unreliable(Data &data, Number pn)
     {
@@ -506,9 +499,15 @@ namespace transport
      * Removes the next ready application delivery, returning reliable receive
      * capacity to the peer and scheduling an updated credit advertisement.
      */
-    std::optional<Delivery> Peer::take_delivery(Time now)
+    std::optional<Delivery> Peer::take_delivery(Time now, ReceiveMode mode)
     {
-        auto delivery = inbox_.take();
+        std::optional<Delivery> delivery;
+        switch (mode)
+        {
+        case ReceiveMode::Scheduled:  delivery = inbox_.take(); break;
+        case ReceiveMode::Reliable:   delivery = inbox_.take_reliable(); break;
+        case ReceiveMode::Unreliable: delivery = inbox_.take_unreliable(); break;
+        }
         if (delivery && reliable(delivery->channel))
         {
             /**

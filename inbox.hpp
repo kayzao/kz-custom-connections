@@ -3,6 +3,7 @@
 #include "packet.hpp"
 
 #include <limits>
+#include <utility>
 #ifdef BENCH_UPDATE_TRACE
 #include "bench/update_trace.hpp"
 #endif
@@ -20,7 +21,7 @@ namespace transport
 #endif
     };
 
-    // Owns the storage promised by reliable credit, plus a separately bounded unreliable queue.
+    // Owns the storage promised by reliable credit, plus one bounded queue per unreliable channel.
     class Inbox
     {
     public:
@@ -58,7 +59,7 @@ namespace transport
         /** Appends a completed reliable slot to the delivery queue. Call once per slot. */
         void make_ready(SlotId slot);
 
-        /** Replaces an unread sequenced snapshot in place. Other arrivals require a free unreliable entry. */
+        /** Each full ring evicts its oldest message. Returns false after storage release. */
         bool push_unreliable(Delivery delivery);
 
         /**
@@ -67,14 +68,15 @@ namespace transport
          */
         void release(SlotId slot);
 
-        /**
-         * Removes the oldest ready message and returns its owned payload, or returns no value if empty.
-         * Copies reliable bytes out of the pool before releasing the slot. Moves unreliable bytes directly.
-         */
+        // Prefer updates, but serve a waiting reliable message after four consecutive updates.
         std::optional<Delivery> take();
 
-        /** Returns whether the delivery queue is empty. Incomplete or blocked reliable messages can still occupy slots. */
-        bool empty() const { return ready_count_ == 0; }
+        // Explicit selection bypasses priority. An empty class returns nullopt without consuming the other.
+        std::optional<Delivery> take_reliable();
+        std::optional<Delivery> take_unreliable();
+
+        // Incomplete and order-blocked messages occupy slots but are not ready for delivery.
+        bool empty() const { return reliable_ready_.empty() && !has_unreliable(); }
 
         /**
          * Frees backing storage during peer teardown once the ready queue is empty.
@@ -91,31 +93,56 @@ namespace transport
             std::size_t size = 0; ///< Payload length in bytes.
             Channel channel{}; ///< Delivery channel for the stored message.
             Number packet_number = 0; ///< Packet number that carried the message.
-            SlotId previous = none; ///< Previous ready reliable slot, or the sentinel.
-            SlotId following = none; ///< Next ready reliable slot, or the sentinel.
+            SlotId previous = none; ///< Previous live reliable slot, or the sentinel.
+            SlotId following = none; ///< Next live reliable slot, or the sentinel.
         };
-        /** Ready queue item: a reliable-pool slot ID or an owned unreliable delivery. */
-        using Ready = std::variant<SlotId, Delivery>;
+        // Fixed-size FIFO backed by preallocated entries.
+        template <typename T>
+        struct ReadyRing
+        {
+            explicit ReadyRing(std::size_t capacity) : entries(capacity) {}
+            std::vector<T> entries;
+            std::size_t head = 0;
+            std::size_t count = 0;
+
+            bool empty() const { return count == 0; }
+            bool full() const { return count == entries.size(); }
+            std::size_t tail() const { return (head + count) % entries.size(); }
+
+            // Callers guarantee space on push and a live front entry on pop.
+            void push(T value)
+            {
+                entries[tail()] = std::move(value);
+                ++count;
+            }
+            void pop()
+            {
+                head = (head + 1) % entries.size();
+                --count;
+            }
+        };
 
         /** Packs live reliable payloads together to reclaim gaps while preserving their slot IDs. */
         void compact();
-
-        /** Appends at the tail of the ready ring. The caller must ensure a queue entry is available. */
-        void push_ready(Ready ready);
 
         Bytes storage_;
         // A linked list of live reliable slots, each with its offset and size in the storage_ pool.
         std::vector<Slot> slots_;
         // A stack of free slot IDs that can be reused for new reliable messages. The caller must ensure a slot is available before popping.
         std::vector<SlotId> free_slots_;
-        // A ring buffer of ready messages, each either a reliable slot ID or an owned unreliable delivery.
-        std::vector<Ready> ready_;
         SlotId first_ = none;
         SlotId last_ = none;
         std::size_t end_ = 0;
-        std::size_t ready_head_ = 0;
-        std::size_t ready_count_ = 0;
-        std::size_t unreliable_count_ = 0;
-        std::optional<std::size_t> pending_sequenced_; // Ring index of the unread sequenced delivery.
+
+        // Reliable bytes stay in storage_ until delivery. Updates own their decoded payloads.
+        ReadyRing<SlotId> reliable_ready_;
+        // Independent FIFOs prevent either unreliable channel from filling the other's slots.
+        ReadyRing<Delivery> sequenced_ready_;
+        ReadyRing<Delivery> unordered_ready_;
+        bool prefer_sequenced_ = false; // Alternate when both have work, starting with UU.
+        bool has_unreliable() const { return !sequenced_ready_.empty() || !unordered_ready_.empty(); }
+
+        static constexpr unsigned max_unreliable_burst = 4;
+        unsigned unreliable_streak_ = 0; // Saturates even if the application drains only updates.
     };
 } // namespace transport

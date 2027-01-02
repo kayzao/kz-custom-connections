@@ -425,6 +425,21 @@ void full_size_probe()
           "retry failed to preserve message identity and use a new PN");
 }
 
+void duplicate_packet_ack()
+{
+    Pair pair;
+    pair.establish();
+    check(pair.client.queue(Channel::UnreliableUnordered, bytes("event"), pair.now), "queue failed");
+    const auto data = emit(pair.client, pair.now);
+    deliver(pair.server, data, pair.now);
+    deliver(pair.server, data, pair.now + 1ms);
+    check(!pair.server.prepare(pair.now + 1ms), "duplicate PN accelerated the delayed ACK");
+    check(frame<Ack>(emit(pair.server, pair.now + 5ms).packet), "original ACK was lost");
+    deliver(pair.server, data, pair.now + 6ms);
+    check(!pair.server.prepare(pair.now + 6ms) && !pair.server.prepare(pair.now + 11ms),
+          "duplicate PN scheduled another ACK");
+}
+
 void channel_delivery()
 {
     Pair pair;
@@ -433,7 +448,7 @@ void channel_delivery()
         Data{Channel::ReliableOrdered, 1, bytes("ordered-1")}, Data{Channel::ReliableUnordered, 1, bytes("unordered-1")},
         Data{Channel::UnreliableUnordered, 0, bytes("effect")}, Data{Channel::UnreliableSequenced, 1, bytes("newer")} }};
     pair.server.receive(later, pair.now);
-    for (const auto expected : {"unordered-1", "effect", "newer"})
+    for (const auto expected : {"effect", "newer", "unordered-1"})
     {
         const auto item = pair.server.take_delivery(pair.now);
         check(item && item->payload == bytes(expected), "channel blocked by reliable ordering gap");
@@ -455,7 +470,57 @@ void channel_delivery()
     check(!pair.server.take_delivery(pair.now), "stale sequenced data delivered");
 }
 
-void newest_unread_snapshot()
+void bounded_inbox_priority()
+{
+    Inbox inbox(4, 2);
+    const auto reliable = Channel::ReliableOrdered;
+    const auto update = Channel::UnreliableUnordered;
+    // Keep both rings backlogged through multiple wraps. Check FIFO within each class.
+    for (Number i = 0; i < 2; ++i)
+    {
+        inbox.make_ready(inbox.store_reliable(reliable, i, bytes("r")));
+        check(inbox.push_unreliable({update, i, bytes("u")}), "initial update");
+    }
+    for (Number i = 0; i < 150; ++i)
+    {
+        for (Number j = 0; j < 4; ++j)
+        {
+            const auto item = inbox.take();
+            const Number pn = 4 * i + j;
+            check(item && item->channel == update && item->packet_number == pn, "update burst order");
+            check(inbox.push_unreliable({update, pn + 2, bytes("u")}), "refill update ring");
+        }
+        const auto item = inbox.take();
+        check(item && item->channel == reliable && item->packet_number == i, "reliable turn missed");
+        inbox.make_ready(inbox.store_reliable(reliable, i + 2, bytes("r")));
+    }
+}
+
+void selective_inbox_delivery()
+{
+    Inbox inbox(4, 1);
+    const auto reliable = Channel::ReliableOrdered;
+    const auto update = Channel::UnreliableUnordered;
+    inbox.make_ready(inbox.store_reliable(reliable, 1, bytes("r")));
+    check(!inbox.take_unreliable() && !inbox.empty(), "empty update poll consumed reliable data");
+    for (Number i = 0; i < 6; ++i)
+        check(inbox.push_unreliable({update, i, bytes("u")}), "queue update");
+    for (Number i = 0; i < 5; ++i)
+    {
+        const auto item = inbox.take_unreliable();
+        check(item && item->packet_number == i, "explicit update selection was throttled");
+    }
+    const auto scheduled = inbox.take();
+    check(scheduled && scheduled->channel == reliable, "scheduler ignored explicit burst");
+    check(!inbox.take_reliable() && !inbox.empty(), "empty reliable poll consumed update");
+    inbox.make_ready(inbox.store_reliable(reliable, 2, bytes("next")));
+    const auto selected = inbox.take_reliable();
+    check(selected && selected->payload == bytes("next"), "explicit reliable selection failed");
+    const auto last = inbox.take();
+    check(last && last->packet_number == 5 && inbox.empty() && !inbox.take(), "drain failed");
+}
+
+void sequenced_fifo_delivery()
 {
     Pair pair;
     pair.establish();
@@ -467,35 +532,66 @@ void newest_unread_snapshot()
     server.receive(Packet{Kind::Short, server.local_id(), 11, 0, {}, {Data{snapshot, 5, bytes("new")}}}, pair.now);
     server.receive(Packet{Kind::Short, server.local_id(), 12, 0, {}, {Data{snapshot, 4, bytes("stale")}}}, pair.now);
 
-    const auto before = server.take_delivery(pair.now);
-    const auto latest = server.take_delivery(pair.now);
-    const auto after = server.take_delivery(pair.now);
-    check(before && before->payload == bytes("before") && after && after->payload == bytes("after"),
-          "snapshot replacement reordered unrelated events");
-    check(latest && latest->packet_number == 11 && latest->payload == bytes("new"),
-          "snapshot replacement lost its payload or packet number");
-    check(!server.take_delivery(pair.now), "more than one unread snapshot");
+    for (const auto expected : {"before", "old", "after", "new"})
+    {
+        const auto item = server.take_delivery(pair.now);
+        check(item && item->payload == bytes(expected), "unreliable FIFO lost or reordered data");
+    }
+    check(!server.take_delivery(pair.now), "stale sequence entered the FIFO");
 
     server.receive(Packet{Kind::Short, server.local_id(), 13, 0, {}, {
         Data{snapshot, 5, bytes("duplicate")}, Data{snapshot, 6, bytes("next")}}}, pair.now);
     const auto next = server.take_delivery(pair.now);
     check(next && next->payload == bytes("next") && !server.take_delivery(pair.now),
-          "reading a snapshot did not free its queue position");
+          "duplicate sequence accepted or next update lost");
 }
 
-void replace_snapshot_at_capacity()
+void sequenced_fifo_at_capacity()
 {
-    Inbox inbox(1, 1);
-    const auto snapshot = Channel::UnreliableSequenced;
-    const auto event = Channel::UnreliableUnordered;
-    check(inbox.push_unreliable({snapshot, 0, Bytes{1}}), "queue initial snapshot");
-    for (Number i = 1; i < 256; ++i)
-        check(inbox.push_unreliable({event, i, Bytes{2}}), "fill unreliable slots");
-    check(!inbox.push_unreliable({event, 256, Bytes{3}}), "unreliable queue exceeded its limit");
-    check(inbox.push_unreliable({snapshot, 257, Bytes{4}}), "full queue rejected replacement");
-    const auto latest = inbox.take();
-    check(latest && latest->packet_number == 257, "replacement lost its place");
-    check(inbox.push_unreliable({snapshot, 258, Bytes{5}}), "snapshot count leaked after replacement");
+    Pair pair;
+    pair.establish();
+    auto &server = pair.server;
+    const auto send = [&](Number pn, Number sequence) {
+        server.receive(Packet{Kind::Short, server.local_id(), pn, 0, {}, {
+            Data{Channel::UnreliableSequenced, sequence, bytes("update")}}}, pair.now);
+    };
+    for (Number i = 0; i < 128; ++i)
+        send(10 + i, i);
+    send(138, 129); // Evict sequence 0 and advance the sequence filter.
+    send(139, 128); // Stale arrivals must not evict anything.
+    for (Number i = 1; i <= 128; ++i)
+    {
+        const auto item = server.take_delivery(pair.now);
+        check(item && item->packet_number == 10 + i, "sequenced overflow or stale filtering failed");
+    }
+    check(!server.take_delivery(pair.now), "sequenced queue exceeded capacity");
+}
+
+void unreliable_queue_isolation()
+{
+    Inbox inbox(4, 1);
+    const auto uu = Channel::UnreliableUnordered;
+    const auto us = Channel::UnreliableSequenced;
+    for (Number i = 0; i < 128; ++i)
+        check(inbox.push_unreliable({uu, i, bytes("event")}), "UU rejected early");
+    check(inbox.push_unreliable({uu, 128, bytes("new")}), "full UU rejected newest event");
+    for (Number i = 0; i < 130; ++i)
+        check(inbox.push_unreliable({us, i, bytes("state")}), "UU blocked US");
+
+    inbox.make_ready(inbox.store_reliable(Channel::ReliableOrdered, 0, bytes("r")));
+    for (Number i = 0; i < 128; ++i)
+    {
+        const auto event = inbox.take();
+        const auto state = inbox.take_unreliable();
+        check(event && event->channel == uu && event->packet_number == i + 1, "UU head-drop, order or isolation");
+        check(state && state->channel == us && state->packet_number == i + 2, "US order or isolation");
+        if (i == 1)
+        {
+            const auto reliable = inbox.take();
+            check(reliable && reliable->channel == Channel::ReliableOrdered, "mixed burst skipped reliable turn");
+        }
+    }
+    check(inbox.empty() && !inbox.take_unreliable(), "unreliable queues did not drain");
 }
 
 void send_budget_reserves_unreliable_capacity()
@@ -746,7 +842,9 @@ void close_retries_and_receive_retention()
     check(frame<Close>(repeat.packet) && repeat.packet.number > close.packet.number, "CLOSE retry did not get fresh PN");
     deliver(pair.server, repeat, pair.now);
     deliver(pair.client, emit(pair.server, pair.now), pair.now);
-    const auto kept = pair.server.take_delivery(pair.now);
+    check(!pair.server.take_delivery(pair.now, Peer::ReceiveMode::Unreliable) && pair.server.has_ready_delivery(),
+          "filtered poll discarded reliable message after close");
+    const auto kept = pair.server.take_delivery(pair.now, Peer::ReceiveMode::Reliable);
     check(kept && kept->payload == bytes("kept"), "CLOSE discarded ready reliable data");
     const auto client_closed = pair.client.take_disconnected();
     const auto server_closed = pair.server.take_disconnected();
@@ -978,9 +1076,13 @@ int main()
         invalid_handshake_proofs();
         lost_opening_packets();
         full_size_probe();
+        duplicate_packet_ack();
         channel_delivery();
-        newest_unread_snapshot();
-        replace_snapshot_at_capacity();
+        bounded_inbox_priority();
+        selective_inbox_delivery();
+        sequenced_fifo_delivery();
+        sequenced_fifo_at_capacity();
+        unreliable_queue_isolation();
         send_budget_reserves_unreliable_capacity();
         reliable_pending_budget_tracks_fragment_retries();
         reliable_pending_budget_ignores_in_flight_probe_copies();

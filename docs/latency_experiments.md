@@ -42,7 +42,7 @@ The queue exposed to the application matters separately from reassembly.
 
 | Backend | Receive path used here |
 |---|---|
-| Custom | Reliable reassembly and sequencing precede one ready FIFO. Wire v6 can replace a pending sequenced snapshot in its existing position. |
+| Custom | Reliable reassembly and sequencing precede one ready FIFO. The version measured here replaced pending sequenced snapshots in place. The current implementation uses two ready rings and retains admitted snapshots. |
 | ENet 1.3.18 | Separate incoming channel lists feed one per-peer dispatchedCommands list. See peer.c, enet_peer_dispatch_incoming_unreliable_commands, enet_peer_dispatch_incoming_reliable_commands and enet_peer_receive. |
 | GameNetworkingSockets 1.5.1 | Completed messages link into shared connection and poll-group receive queues. Our adapter calls ReceiveMessagesOnPollGroup. See steamnetworkingsockets_connections.cpp and csteamnetworkingsockets.cpp. |
 | Picoquic | Stream and DATAGRAM callbacks are distinct. Our adapter reassembles stream messages and routes both through queue_message into events_. This FIFO is an adapter choice. |

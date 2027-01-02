@@ -95,16 +95,6 @@ namespace transport
             deadline_ = now + max_ack_delay;
     }
 
-    /** Schedules an ACK report for one retained packet, such as after receiving its duplicate. */
-    void ReceiveHistory::report(Number pn, Time now)
-    {
-        if (contains(pn))
-        {
-            pending_.insert(pn);
-            deadline_ = now;
-        }
-    }
-
     /** Marks all retained packet numbers pending for ACK reporting and makes the report due now. */
     void ReceiveHistory::report_all(Time now)
     {
