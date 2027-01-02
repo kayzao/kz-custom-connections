@@ -215,7 +215,7 @@ recvmsg() -> reject truncation -> decode fields and frames
           -> buffer by channel -> return one application event
 ```
 
-A datagram need not be the next PN to be received. The socket can take input whenever it is readable, and the transport applies its checks per datagram. Wrong addresses, unknown CIDs, malformed lengths and unsupported packet kinds are discarded. A duplicate retained PN is not delivered again, but an ACK-eliciting duplicate can make its ACK due again. A PN outside the history window is dropped.
+A datagram need not be the next PN to be received. The socket can take input whenever it is readable, and the transport applies its checks per datagram. Wrong addresses, unknown CIDs, malformed lengths and unsupported packet kinds are discarded. An ordinary duplicate PN is discarded without redelivery or any change to ACK scheduling. Handshake and shutdown retries have separate handling. A PN outside the history window is dropped.
 
 `Peer::admit()` checks the entire packet's new reliable messages for duplicate SEQs, the reliable sequence window and available advertised credit before committing delivery. This prevents an ACK from claiming responsibility for a reliable message the inbox cannot store. A valid packet may still lose an unreliable frame if its separate queue is full.
 

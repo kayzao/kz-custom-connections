@@ -318,16 +318,9 @@ namespace transport
             complete_fin(now);
             return;
         }
-        // Packet number is too old or already received, but still process ACKs and refresh idle timer.
-        if (received_.too_old(packet.number))
+        // Ignore old and duplicate packets without changing the original ACK deadline.
+        if (received_.too_old(packet.number) || received_.contains(packet.number))
             return;
-        if (received_.contains(packet.number))
-        {
-            // send another ACK for the packet if it was ACK-eliciting, even if it's a duplicate
-            if (eliciting(packet))
-                received_.report(packet.number, now);
-            return;
-        }
 
         // If FIN is present, ensure it matches the expected end of the channel and that no stale sequences are buffered.
         if (fin && !matches_fin(*fin))

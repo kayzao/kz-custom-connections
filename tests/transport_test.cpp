@@ -425,6 +425,21 @@ void full_size_probe()
           "retry failed to preserve message identity and use a new PN");
 }
 
+void duplicate_packet_ack()
+{
+    Pair pair;
+    pair.establish();
+    check(pair.client.queue(Channel::UnreliableUnordered, bytes("event"), pair.now), "queue failed");
+    const auto data = emit(pair.client, pair.now);
+    deliver(pair.server, data, pair.now);
+    deliver(pair.server, data, pair.now + 1ms);
+    check(!pair.server.prepare(pair.now + 1ms), "duplicate PN accelerated the delayed ACK");
+    check(frame<Ack>(emit(pair.server, pair.now + 5ms).packet), "original ACK was lost");
+    deliver(pair.server, data, pair.now + 6ms);
+    check(!pair.server.prepare(pair.now + 6ms) && !pair.server.prepare(pair.now + 11ms),
+          "duplicate PN scheduled another ACK");
+}
+
 void channel_delivery()
 {
     Pair pair;
@@ -1061,6 +1076,7 @@ int main()
         invalid_handshake_proofs();
         lost_opening_packets();
         full_size_probe();
+        duplicate_packet_ack();
         channel_delivery();
         bounded_inbox_priority();
         selective_inbox_delivery();

@@ -26,7 +26,6 @@ namespace transport
         bool too_old(Number pn) const;
         bool contains(Number pn) const;
         void record(Number pn, Time now, bool eliciting, bool immediate);
-        void report(Number pn, Time now);
         void report_all(Time now);
         bool pending() const { return !pending_.empty(); }
         std::optional<Time> deadline() const { return deadline_; }
