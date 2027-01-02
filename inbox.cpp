@@ -9,12 +9,13 @@ namespace transport
 {
     namespace
     {
-        constexpr std::size_t unreliable_capacity = 256; // Unreliable traffic cannot consume reserved reliable slots.
+        constexpr std::size_t unreliable_channel_capacity = 128;
     }
 
     Inbox::Inbox(std::size_t byte_capacity, std::size_t message_capacity)
         : storage_(byte_capacity), slots_(message_capacity),
-          reliable_ready_(message_capacity), unreliable_ready_(unreliable_capacity)
+          reliable_ready_(message_capacity), sequenced_ready_(unreliable_channel_capacity),
+          unordered_ready_(unreliable_channel_capacity)
     {
         // Reserve bytes, slots, and delivery positions before the handshake advertises credit.
         free_slots_.reserve(message_capacity);
@@ -84,10 +85,15 @@ namespace transport
             delivery.ready = std::chrono::steady_clock::now();
         }
 #endif
-        // Both unreliable channels share FIFO order. Never evict an admitted message.
-        if (unreliable_ready_.full())
-            return false;
-        unreliable_ready_.push(std::move(delivery));
+        const bool sequenced = delivery.channel == Channel::UnreliableSequenced;
+        auto &queue = sequenced ? sequenced_ready_ : unordered_ready_;
+        if (queue.full())
+        {
+            if (queue.empty()) // Zero capacity after teardown.
+                return false;
+            queue.pop(); // Evict only the oldest arrival on this channel.
+        }
+        queue.push(std::move(delivery));
         return true;
     }
 
@@ -111,7 +117,7 @@ namespace transport
     std::optional<Delivery> Inbox::take()
     {
         // Never idle if either class has work. The burst bound counts messages, not bytes.
-        if (!unreliable_ready_.empty() &&
+        if (has_unreliable() &&
             (reliable_ready_.empty() || unreliable_streak_ < max_unreliable_burst))
             return take_unreliable();
         return take_reliable();
@@ -135,11 +141,15 @@ namespace transport
 
     std::optional<Delivery> Inbox::take_unreliable()
     {
-        if (unreliable_ready_.empty())
+        if (!has_unreliable())
             return std::nullopt;
 
-        auto result = std::move(unreliable_ready_.entries[unreliable_ready_.head]);
-        unreliable_ready_.pop();
+        // Give the other channel the next contested turn, even after a single-channel burst.
+        const bool sequenced = unordered_ready_.empty() || (prefer_sequenced_ && !sequenced_ready_.empty());
+        auto &queue = sequenced ? sequenced_ready_ : unordered_ready_;
+        auto result = std::move(queue.entries[queue.head]);
+        queue.pop();
+        prefer_sequenced_ = !sequenced;
         // Explicit takes also count toward the next automatically scheduled turn.
         if (unreliable_streak_ < max_unreliable_burst)
             ++unreliable_streak_;
@@ -155,6 +165,7 @@ namespace transport
         std::vector<Slot>{}.swap(slots_);
         std::vector<SlotId>{}.swap(free_slots_);
         reliable_ready_ = ReadyRing<SlotId>(0);
-        unreliable_ready_ = ReadyRing<Delivery>(0);
+        sequenced_ready_ = ReadyRing<Delivery>(0);
+        unordered_ready_ = ReadyRing<Delivery>(0);
     }
 } // namespace transport

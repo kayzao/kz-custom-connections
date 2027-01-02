@@ -540,20 +540,43 @@ void sequenced_fifo_at_capacity()
         server.receive(Packet{Kind::Short, server.local_id(), pn, 0, {}, {
             Data{Channel::UnreliableSequenced, sequence, bytes("update")}}}, pair.now);
     };
-    for (Number i = 0; i < 256; ++i)
+    for (Number i = 0; i < 128; ++i)
         send(10 + i, i);
-    send(266, 257); // Full ring must drop this arrival without advancing the sequence filter.
-    const auto first = server.take_delivery(pair.now);
-    check(first && first->packet_number == 10, "full queue evicted the oldest update");
-    send(267, 256); // Still newer than the last admitted sequence, 255.
-    for (Number i = 1; i < 256; ++i)
+    send(138, 129); // Evict sequence 0 and advance the sequence filter.
+    send(139, 128); // Stale arrivals must not evict anything.
+    for (Number i = 1; i <= 128; ++i)
     {
         const auto item = server.take_delivery(pair.now);
-        check(item && item->packet_number == 10 + i, "queued update lost or reordered");
+        check(item && item->packet_number == 10 + i, "sequenced overflow or stale filtering failed");
     }
-    const auto wrapped = server.take_delivery(pair.now);
-    check(wrapped && wrapped->packet_number == 267 && !server.take_delivery(pair.now),
-          "overflow advanced the sequence filter or corrupted the wrapped FIFO");
+    check(!server.take_delivery(pair.now), "sequenced queue exceeded capacity");
+}
+
+void unreliable_queue_isolation()
+{
+    Inbox inbox(4, 1);
+    const auto uu = Channel::UnreliableUnordered;
+    const auto us = Channel::UnreliableSequenced;
+    for (Number i = 0; i < 128; ++i)
+        check(inbox.push_unreliable({uu, i, bytes("event")}), "UU rejected early");
+    check(inbox.push_unreliable({uu, 128, bytes("new")}), "full UU rejected newest event");
+    for (Number i = 0; i < 130; ++i)
+        check(inbox.push_unreliable({us, i, bytes("state")}), "UU blocked US");
+
+    inbox.make_ready(inbox.store_reliable(Channel::ReliableOrdered, 0, bytes("r")));
+    for (Number i = 0; i < 128; ++i)
+    {
+        const auto event = inbox.take();
+        const auto state = inbox.take_unreliable();
+        check(event && event->channel == uu && event->packet_number == i + 1, "UU head-drop, order or isolation");
+        check(state && state->channel == us && state->packet_number == i + 2, "US order or isolation");
+        if (i == 1)
+        {
+            const auto reliable = inbox.take();
+            check(reliable && reliable->channel == Channel::ReliableOrdered, "mixed burst skipped reliable turn");
+        }
+    }
+    check(inbox.empty() && !inbox.take_unreliable(), "unreliable queues did not drain");
 }
 
 void send_budget_reserves_unreliable_capacity()
@@ -1043,6 +1066,7 @@ int main()
         selective_inbox_delivery();
         sequenced_fifo_delivery();
         sequenced_fifo_at_capacity();
+        unreliable_queue_isolation();
         send_budget_reserves_unreliable_capacity();
         reliable_pending_budget_tracks_fragment_retries();
         reliable_pending_budget_ignores_in_flight_probe_copies();

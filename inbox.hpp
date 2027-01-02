@@ -21,7 +21,7 @@ namespace transport
 #endif
     };
 
-    // Owns the storage promised by reliable credit, plus a separately bounded unreliable queue.
+    // Owns the storage promised by reliable credit, plus one bounded queue per unreliable channel.
     class Inbox
     {
     public:
@@ -59,7 +59,7 @@ namespace transport
         /** Appends a completed reliable slot to the delivery queue. Call once per slot. */
         void make_ready(SlotId slot);
 
-        /** Append either unreliable channel in arrival order. Return false when full. */
+        /** Each full ring evicts its oldest message. Returns false after storage release. */
         bool push_unreliable(Delivery delivery);
 
         /**
@@ -76,7 +76,7 @@ namespace transport
         std::optional<Delivery> take_unreliable();
 
         // Incomplete and order-blocked messages occupy slots but are not ready for delivery.
-        bool empty() const { return reliable_ready_.empty() && unreliable_ready_.empty(); }
+        bool empty() const { return reliable_ready_.empty() && !has_unreliable(); }
 
         /**
          * Frees backing storage during peer teardown once the ready queue is empty.
@@ -136,7 +136,12 @@ namespace transport
 
         // Reliable bytes stay in storage_ until delivery. Updates own their decoded payloads.
         ReadyRing<SlotId> reliable_ready_;
-        ReadyRing<Delivery> unreliable_ready_;
+        // Independent FIFOs prevent either unreliable channel from filling the other's slots.
+        ReadyRing<Delivery> sequenced_ready_;
+        ReadyRing<Delivery> unordered_ready_;
+        bool prefer_sequenced_ = false; // Alternate when both have work, starting with UU.
+        bool has_unreliable() const { return !sequenced_ready_.empty() || !unordered_ready_.empty(); }
+
         static constexpr unsigned max_unreliable_burst = 4;
         unsigned unreliable_streak_ = 0; // Saturates even if the application drains only updates.
     };
